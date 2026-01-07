@@ -1,0 +1,24 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <ClCompile Include="hash.c" />
+    <ClCompile Include="kvs_array.c" />
+    <ClCompile Include="kvs_hash.c" />
+    <ClCompile Include="kvs_rbtree.c" />
+    <ClCompile Include="kvstore.c" />
+    <ClCompile Include="reactor.c" />
+    <ClCompile Include="kvs_skiptable.c" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="kvs_hash" />
+    <None Include="kvstore.excalidraw" />
+    <None Include="kvstore1.excalidraw" />
+    <None Include="Makefile" />
+    <None Include="Makefile.default" />
+    <None Include="README.md" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="kvstore.h" />
+    <ClInclude Include="server.h" />
+  </ItemGroup>
+</Project>
