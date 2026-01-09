@@ -8,6 +8,8 @@
     <ClCompile Include="kvstore.c" />
     <ClCompile Include="reactor.c" />
     <ClCompile Include="kvs_skiptable.c" />
+    <ClCompile Include="serialize.c" />
+    <ClCompile Include="base.c" />
   </ItemGroup>
   <ItemGroup>
     <None Include="kvs_hash" />
@@ -20,5 +22,7 @@
   <ItemGroup>
     <ClInclude Include="kvstore.h" />
     <ClInclude Include="server.h" />
+    <ClInclude Include="serialize.h" />
+    <ClInclude Include="base.h" />
   </ItemGroup>
 </Project>

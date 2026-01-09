@@ -1,10 +1,5 @@
 #pragma once
-typedef unsigned int uint;
-typedef struct CharP
-{
-	char* buffer;
-	uint length;
-}CharP;
+#include "base.h"
 
 typedef struct SerializeBufferInfor
 {

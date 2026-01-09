@@ -81,6 +81,7 @@
     <LibraryPath>../NtyCo/</LibraryPath>
   </PropertyGroup>
   <ItemGroup>
+    <ClCompile Include="base.c" />
     <ClCompile Include="hash.c" />
     <ClCompile Include="kvstore.c" />
     <ClCompile Include="kvs_array.c" />
@@ -88,6 +89,7 @@
     <ClCompile Include="kvs_rbtree.c" />
     <ClCompile Include="kvs_skiptable.c" />
     <ClCompile Include="reactor.c" />
+    <ClCompile Include="serialize.c" />
   </ItemGroup>
   <ItemGroup>
     <None Include="kvstore.excalidraw" />
@@ -98,7 +100,9 @@
     <None Include="README.md" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="base.h" />
     <ClInclude Include="kvstore.h" />
+    <ClInclude Include="serialize.h" />
     <ClInclude Include="server.h" />
   </ItemGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">

@@ -1,0 +1,52 @@
+#pragma once
+#include <stdio.h>
+#include <string.h>
+
+typedef unsigned int uint;
+
+typedef enum NetworkMode
+{
+	eRector,
+	eProactor,
+	eCoroutine
+}NetworkMode;
+
+typedef enum DataStructure
+{
+	eArray,
+	eRbtree,
+	eHash,
+	eSkipList
+}DataStructure;
+
+typedef enum WorkMode
+{
+	eAllData,
+	eModifi
+}WorkMode;
+
+
+typedef enum Distributed
+{
+	eMaster,
+	eSlaver
+}Distributed;
+
+
+typedef struct Configuration //≈‰÷√–≈œ¢
+{
+	short startPort;
+	int portCount;
+	NetworkMode netMode;
+	DataStructure structure;
+	WorkMode workMode;
+	Distributed grade;
+}Configuration;
+
+typedef struct CharP
+{
+	char* buffer;
+	uint length;
+}CharP;
+
+extern Configuration _config;

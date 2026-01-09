@@ -1,6 +1,4 @@
 #include "serialize.h"
-#include <stdio.h>
-#include <string.h>
 
 int serializeVersion = 1;
 
