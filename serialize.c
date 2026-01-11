@@ -2,6 +2,30 @@
 
 int serializeVersion = 1;
 
+void mallocBufferInfor(SerializeBufferInfor* bufferInfor)
+{
+	if (bufferInfor == NULL
+		|| bufferInfor->count == 0)
+	{
+		return;
+	}
+	bufferInfor->keys = (CharP*)malloc(sizeof(CharP) * bufferInfor->count);
+	bufferInfor->values = (CharP*)malloc(sizeof(CharP) * bufferInfor->count);
+}
+
+void freeBufferInfor(SerializeBufferInfor* bufferInfor)
+{
+	if (bufferInfor == NULL
+		|| bufferInfor->count == 0)
+	{
+		return;
+	}
+	free(bufferInfor->keys);
+	free(bufferInfor->values);
+	bufferInfor->keys = NULL;
+	bufferInfor->values = NULL;
+}
+
 int serializeArrayOut(char* fileName, SerializeBufferInfor* bufferInfor)
 {
 	if (bufferInfor == NULL
@@ -41,8 +65,8 @@ int serializeArrayOut(char* fileName, SerializeBufferInfor* bufferInfor)
 
 	for (uint i = 0; i < count; i++)
 	{
-		CharP* keyP = &bufferInfor->key[i];
-		CharP* valueP = &bufferInfor->value[i];
+		CharP* keyP = &bufferInfor->keys[i];
+		CharP* valueP = &bufferInfor->values[i];
 		fwrite(&keyP->length, sizeof(uint), 1, fileP);
 		fwrite(keyP->buffer, keyP->length, 1, fileP);
 		fwrite(&valueP->length, sizeof(uint), 1, fileP);
@@ -108,13 +132,13 @@ int serializeArrayIn(char* fileName, SerializeBufferInfor* bufferInfor)
 			return -4;
 		}
 	}
-
-	bufferInfor->key = (CharP*)malloc(sizeof(CharP) * count);
-	bufferInfor->value = (CharP*)malloc(sizeof(CharP) * count);
+	bufferInfor->count = count;
+	bufferInfor->keys = (CharP*)malloc(sizeof(CharP) * count);
+	bufferInfor->values = (CharP*)malloc(sizeof(CharP) * count);
 	for (uint i = 0; i < count; i++)
 	{
-		CharP* keyP = &bufferInfor->key[i];
-		CharP* valueP = &bufferInfor->key[i];
+		CharP* keyP = &bufferInfor->keys[i];
+		CharP* valueP = &bufferInfor->values[i];
 		res = fread(&keyP->length, 1, sizeof(uint), fileP);
 		if (res != sizeof(uint))
 		{
@@ -136,7 +160,7 @@ int serializeArrayIn(char* fileName, SerializeBufferInfor* bufferInfor)
 		}
 		valueP->buffer = (char*)malloc(valueP->length);
 		res = fread(valueP->buffer, 1, valueP->length, fileP);
-		if (res != keyP->length)
+		if (res != valueP->length)
 		{
 			fclose(fileP);
 			return -5;

@@ -16,6 +16,7 @@
 
 
 kvs_hash_t global_hash;
+kvs_hash_t kvs_mod_hash;
 
 
 //Connection 

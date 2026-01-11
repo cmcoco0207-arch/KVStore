@@ -15,7 +15,7 @@
 
 
 #include "server.h"
-
+#include "base.h"
 
 #define CONNECTION_SIZE			1024 // 1024 * 1024
 
@@ -263,8 +263,8 @@ int reactor_start(unsigned short port, msg_handler handler) {
 	epfd = epoll_create(1);
 
 	int i = 0;
-
-	for (i = 0;i < MAX_PORTS;i ++) {
+	int* serverFds = (int*)malloc(sizeof(int) * _config.portCount);
+	for (i = 0;i < _config.portCount;i ++) {
 		
 		int sockfd = r_init_server(port + i);
 		
@@ -272,11 +272,12 @@ int reactor_start(unsigned short port, msg_handler handler) {
 		conn_list[sockfd].r_action.recv_callback = accept_cb;
 		
 		set_event(sockfd, EPOLLIN, 1);
+		serverFds[i] = serverFds;
 	}
 
 	gettimeofday(&begin, NULL);
 
-	while (1) { // mainloop
+	while (_exitKV <= 0) { // mainloop
 
 		struct epoll_event events[1024] = {0};
 		int nready = epoll_wait(epfd, events, 1024, -1);
@@ -306,7 +307,12 @@ int reactor_start(unsigned short port, msg_handler handler) {
 
 	}
 	
-
+	close(epfd);
+	for (i = 0; i < _config.portCount; i++)
+	{
+			close(serverFds[i]);
+	}
+	free(serverFds);
 }
 
 

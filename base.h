@@ -41,6 +41,7 @@ typedef struct Configuration //≈‰÷√–≈œ¢
 	DataStructure structure;
 	WorkMode workMode;
 	Distributed grade;
+	char* kvdb;
 }Configuration;
 
 typedef struct CharP
@@ -50,3 +51,4 @@ typedef struct CharP
 }CharP;
 
 extern Configuration _config;
+extern int _exitKV;
