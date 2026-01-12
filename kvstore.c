@@ -5,7 +5,7 @@
 #include "kvstore.h"
 #include "base.h"
 #include "serialize.h"
-
+#include "memPool.h"
 #include <time.h>
 
 #if ENABLE_ARRAY
@@ -22,12 +22,14 @@ extern kvs_hash_t global_hash;
 
 extern kvs_hash_t kvs_mod_hash;
 
+MemPool kv_memPool;
+
 void* kvs_malloc(size_t size) {
-	return malloc(size);
+	return mallocFromMemPool(&kv_memPool, size);
 }
 
 void kvs_free(void* ptr) {
-	return free(ptr);
+	return freeFromMemPool(&kv_memPool, ptr);
 }
 
 
@@ -198,7 +200,7 @@ void exitKVStore()
 		serializeArrayOut(fileName, &bufferInfor);
 		freeBufferInfor(&bufferInfor);
 	}
-	
+
 	_exitKV = 1;
 }
 
@@ -526,7 +528,7 @@ int init_kvengine(void) {
 		}
 		freeBufferInfor(&bufferInfor);
 	}
-
+	creatMemPool(&kv_memPool, 1000100 / 9);
 	return 0;
 }
 
@@ -552,6 +554,7 @@ void dest_kvengine(void) {
 		free(_config.kvdb);
 		_config.kvdb = NULL;
 	}
+	destroyMemPool(&kv_memPool);
 }
 
 void initConfig(char* configFile)
@@ -608,8 +611,8 @@ void initConfig(char* configFile)
 		}
 		else if (strcmp(key, "kvdb") == 0)
 		{
-			_config.kvdb = (char*)malloc(strlen(value)) ;
-			memcpy(_config.kvdb,value, strlen(value));
+			_config.kvdb = (char*)malloc(strlen(value));
+			memcpy(_config.kvdb, value, strlen(value));
 		}
 	}
 	fclose(fileP);
