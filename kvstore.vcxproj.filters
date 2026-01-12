@@ -10,6 +10,7 @@
     <ClCompile Include="kvs_skiptable.c" />
     <ClCompile Include="serialize.c" />
     <ClCompile Include="base.c" />
+    <ClCompile Include="memPool.c" />
   </ItemGroup>
   <ItemGroup>
     <None Include="kvs_hash" />
@@ -24,5 +25,6 @@
     <ClInclude Include="server.h" />
     <ClInclude Include="serialize.h" />
     <ClInclude Include="base.h" />
+    <ClInclude Include="memPool.h" />
   </ItemGroup>
 </Project>

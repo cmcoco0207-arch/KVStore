@@ -1,0 +1,29 @@
+#pragma once
+typedef unsigned int uint;
+
+typedef struct MemBlock
+{
+	uint count;
+	uint singleSie;
+	void* blcokP;
+	void* freeMemHead;
+
+}MemBlock;
+
+typedef struct MemPool
+{
+	MemBlock mem16;
+	MemBlock mem32;
+	MemBlock mem64;
+	MemBlock mem128;
+	MemBlock mem256;
+	MemBlock mem512;
+	MemBlock mem1024;
+	MemBlock mem2048;
+	MemBlock mem4096;//“≥¥Û–°
+}MemPool;
+
+void creatMemPool(MemPool* memPool, uint preassignCount);
+
+void destroyMemPool(MemPool* memPool);
+

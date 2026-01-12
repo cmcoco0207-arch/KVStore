@@ -88,6 +88,7 @@
     <ClCompile Include="kvs_hash.c" />
     <ClCompile Include="kvs_rbtree.c" />
     <ClCompile Include="kvs_skiptable.c" />
+    <ClCompile Include="memPool.c" />
     <ClCompile Include="reactor.c" />
     <ClCompile Include="serialize.c" />
   </ItemGroup>
@@ -102,6 +103,7 @@
   <ItemGroup>
     <ClInclude Include="base.h" />
     <ClInclude Include="kvstore.h" />
+    <ClInclude Include="memPool.h" />
     <ClInclude Include="serialize.h" />
     <ClInclude Include="server.h" />
   </ItemGroup>
