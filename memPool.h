@@ -7,20 +7,20 @@ typedef struct MemBlock
 	uint singleSie;
 	void* blcokP;
 	void* freeMemHead;
-
+	MemBlock* nextBlock;
 }MemBlock;
 
 typedef struct MemPool
 {
-	MemBlock mem16;
-	MemBlock mem32;
-	MemBlock mem64;
-	MemBlock mem128;
-	MemBlock mem256;
-	MemBlock mem512;
-	MemBlock mem1024;
-	MemBlock mem2048;
-	MemBlock mem4096;//页大小
+	MemBlock* mem16;
+	MemBlock* mem32;
+	MemBlock* mem64;
+	MemBlock* mem128;
+	MemBlock* mem256;
+	MemBlock* mem512;
+	MemBlock* mem1024;
+	MemBlock* mem2048;
+	MemBlock* mem4096;//页大小
 
 	MemBlock* memBlocks[9];
 }MemPool;

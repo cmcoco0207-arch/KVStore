@@ -39,3 +39,5 @@ obj/x64/Debug/-70191802.Local_Remote_PathMapping.tlog
 obj/x64/Debug/-70191802.RemoteProjectDirFile.tlog
 .vs/
 kvstore.sln
+KVQPSTool/bin/
+KVQPSTool/obj/

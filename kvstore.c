@@ -528,7 +528,6 @@ int init_kvengine(void) {
 		}
 		freeBufferInfor(&bufferInfor);
 	}
-	creatMemPool(&kv_memPool, 1000100 / 9);
 	return 0;
 }
 
@@ -622,6 +621,7 @@ int main(int argc, char* argv[]) {
 	if (argc != 2) return -1;
 
 	initConfig(argv[1]);
+	creatMemPool(&kv_memPool, 10000);
 
 	int port = _config.startPort;
 
