@@ -3,5 +3,7 @@
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <RemoteDebuggerCommandArguments>./config.ini</RemoteDebuggerCommandArguments>
     <DebuggerFlavor>LinuxDebugger</DebuggerFlavor>
+    <RemoteDebuggingTarget>-70191802;192.168.48.129 (username=, port=22, authentication=Password)</RemoteDebuggingTarget>
+    <RemoteTarget>-70191802;192.168.48.129 (username=, port=22, authentication=Password)</RemoteTarget>
   </PropertyGroup>
 </Project>

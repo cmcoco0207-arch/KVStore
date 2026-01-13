@@ -45,7 +45,7 @@ void doWork(int fd, int count)
 
 	char buffer[1024] = {};
 	iovec iodata[4] = {};
-	iodata[0] = { (void*)("SET"),4 };
+	iodata[0] = { (void*)("SET "),4 };
 	for (size_t i = 0; i < count; i++)
 	{
 		uint pos = i % 9;
@@ -53,14 +53,19 @@ void doWork(int fd, int count)
 		std::string value = (*strRandoms[pos])();
 
 		iodata[1] = { (void*)(key.c_str()),key.size() };
-		iodata[2] = { (void*)(" "),2 };
+		iodata[2] = { (void*)(" "),1 };
 		iodata[3] = { (void*)(value.c_str()),value.size() };
 
-		writev(fd, iodata, 4);
-		recv(fd, buffer, 1024, 0);
-		if (strcmp("OK", buffer) != 0)
+		size_t res = writev(fd, iodata, 4);
+		if (res <= 0)
 		{
-			std::cout << "Fail:" + key << '\n';
+			std::cout << "writev error\n";
+		}
+		recv(fd, buffer, 1024, 0);
+		if (strcmp("OK\r\n", buffer) != 0
+			&& strcmp("EXIST\r\n", buffer) != 0)
+		{
+			std::cout << "Fail:" << buffer << '\n';
 		}
 		memset(buffer, 0, 1024);
 	}
@@ -81,6 +86,10 @@ int main(int argc, char** argv)
 	int range = atoi(argv[3]);
 	int count = atoi(argv[4]);
 
+	if (count < range)
+	{
+		count = range;
+	}
 	sockaddr_in addr = { 0 };
 	addr.sin_family = AF_INET;
 	inet_aton(ip, &addr.sin_addr);
@@ -119,6 +128,6 @@ int main(int argc, char** argv)
 	}
 	std::cout << "Total number of requests:" << count << '\n';
 	std::cout << "Duration:" << msTimes << "ms\n";
-	std::cout << "QPS:" << count / msTimes / 1000 << "ms\n";
+	std::cout << "QPS:" << count / msTimes / 1000 << "\n";
 	return 0;
 }

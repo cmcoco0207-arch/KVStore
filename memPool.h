@@ -7,7 +7,7 @@ typedef struct MemBlock
 	uint singleSie;
 	void* blcokP;
 	void* freeMemHead;
-	MemBlock* nextBlock;
+	struct MemBlock* nextBlock;
 }MemBlock;
 
 typedef struct MemPool
