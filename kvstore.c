@@ -5,7 +5,8 @@
 #include "kvstore.h"
 #include "base.h"
 #include "serialize.h"
-#include "memPool.h"
+#include "protocol.h"
+
 #include <time.h>
 
 #if ENABLE_ARRAY
@@ -21,16 +22,6 @@ extern kvs_hash_t global_hash;
 #endif
 
 extern kvs_hash_t kvs_mod_hash;
-
-MemPool kv_memPool;
-
-void* kvs_malloc(size_t size) {
-	return mallocFromMemPool(&kv_memPool, size);
-}
-
-void kvs_free(void* ptr) {
-	return freeFromMemPool(&kv_memPool, ptr);
-}
 
 
 const char* command[] = {
@@ -181,15 +172,15 @@ void exitKVStore()
 		{
 			hashnode_t* hashNode = kvs_mod_hash.nodes[i];
 			if (hashNode == NULL
-				|| hashNode->key == NULL)
+				|| hashNode->key.buffer == NULL)
 			{
 				continue;
 			}
 
-			bufferInfor.keys[pos].buffer = hashNode->key;
+			bufferInfor.keys[pos].buffer = hashNode->key.buffer;
 			bufferInfor.keys[pos].length = strlen(bufferInfor.keys[pos].buffer);
 
-			bufferInfor.values[pos].buffer = hashNode->value;
+			bufferInfor.values[pos].buffer = hashNode->value.buffer;
 			bufferInfor.values[pos].length = strlen(bufferInfor.values[pos].buffer);
 			pos++;
 			if (pos == bufferInfor.count)
@@ -620,8 +611,8 @@ void initConfig(char* configFile)
 int main(int argc, char* argv[]) {
 	if (argc != 2) return -1;
 
+	creatMemPool(&kv_memPool, 1000);
 	initConfig(argv[1]);
-	creatMemPool(&kv_memPool, 10000);
 
 	int port = _config.startPort;
 
@@ -638,6 +629,6 @@ int main(int argc, char* argv[]) {
 
 	dest_kvengine();
 
-}
+	}
 
 

@@ -57,3 +57,10 @@ extern MemPool kv_memPool;
 
 void* kvs_malloc(size_t size);
 void kvs_free(void* ptr);
+
+void createChar(CharP* p, uint len);
+void destroyChar(CharP* p);
+
+//会重新分配des的buffer
+int copyChar(CharP* des, CharP* src);
+int isSameChar(CharP* a, CharP* b);
