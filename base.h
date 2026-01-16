@@ -1,6 +1,7 @@
 #pragma once
 #include <stdio.h>
 #include <string.h>
+#include "memPool.h"
 
 typedef unsigned int uint;
 
@@ -52,3 +53,7 @@ typedef struct CharP
 
 extern Configuration _config;
 extern int _exitKV;
+extern MemPool kv_memPool;
+
+void* kvs_malloc(size_t size);
+void kvs_free(void* ptr);

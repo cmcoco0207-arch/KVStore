@@ -1,0 +1,143 @@
+#include "protocol.h"
+#include "base.h"
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+
+int g_header = 0xaabbeeff;
+short g_versions = 1;
+int g_protocolDescribeLen = 12;
+
+
+int analysisProtocol(char* msg, int msgLen, Protocol* protocol, int* usedLen)
+{
+	if (msg == NULL
+		|| protocol == NULL
+		|| msgLen <= g_protocolDescribeLen)
+	{
+		return eLengthError;
+	}
+	*usedLen = 0;
+
+	int header = *(int*)msg;
+	if (header != g_header)
+	{
+		return eFormatError;
+	}
+	msg += sizeof(int);
+
+	short versions = *(short*)msg;
+	if (versions != g_versions)
+	{
+		return eFormatError;
+	}
+	msg += sizeof(short);
+
+	short count = *(short*)msg;
+	msg += sizeof(short);
+
+	int cmdLen = *(int*)msg;
+	msg += sizeof(int);
+
+	if (msgLen - g_protocolDescribeLen < cmdLen)
+	{
+		return eLengthError;
+	}
+
+	protocol->header = header;
+	protocol->versions = versions;
+	protocol->cmdCount = count;
+	protocol->cmdBinaryLen = cmdLen;
+
+	ProtocolCMD* cmds = (ProtocolCMD*)kvs_malloc(sizeof(ProtocolCMD) * count);
+	for (int i = 0; i < count; i++)
+	{
+		ProtocolCMD* cmd = cmds + i;
+		cmd->type = *(uint8_t*)msg;
+		msg += sizeof(uint8_t);
+
+		cmd->keyLen = *(int*)msg;
+		msg += sizeof(int);
+
+		cmd->key = (char*)kvs_malloc(cmd->keyLen);
+		memcpy(cmd->key, msg, cmd->keyLen);
+		msg += cmd->keyLen;
+
+		cmd->valueLen = *(int*)msg;
+		msg += sizeof(int);
+
+		cmd->vlaue = (char*)kvs_malloc(cmd->valueLen);
+		memcpy(cmd->vlaue, msg, cmd->valueLen);
+		msg += cmd->valueLen;
+	}
+	protocol->pCmd = cmds;
+	*usedLen = cmdLen + g_protocolDescribeLen;
+	return 0;
+}
+
+int serializeProtocol(Protocol* protocol, char** msg, int* msgLen)
+{
+	if (protocol == NULL
+		|| msg == NULL)
+	{
+		return eFormatError;
+	}
+
+	*msgLen = g_protocolDescribeLen + protocol->cmdBinaryLen;
+	char* binyMsg = (char*)kvs_malloc(*msgLen);
+	*msg = binyMsg;
+
+	*(int*)binyMsg = g_header;
+	binyMsg += sizeof(int);
+
+	*(short*)binyMsg = g_versions;
+	binyMsg += sizeof(short);
+
+	*(short*)binyMsg = protocol->cmdCount;
+	binyMsg += sizeof(short);
+
+	*(int*)binyMsg = protocol->cmdBinaryLen;
+	binyMsg += sizeof(int);
+
+	for (int i = 0; i < protocol->cmdCount; i++)
+	{
+		ProtocolCMD* cmd = protocol->pCmd + i;
+
+		*(uint8_t*)binyMsg = cmd->type;
+		binyMsg += sizeof(uint8_t);
+
+		*(int*)binyMsg = cmd->keyLen;
+		binyMsg += sizeof(int);
+
+		memcpy(binyMsg, cmd->key, cmd->keyLen);
+		binyMsg += cmd->keyLen;
+
+		*(int*)binyMsg = cmd->valueLen;
+		binyMsg += sizeof(int);
+
+		memcpy(binyMsg, cmd->vlaue, cmd->valueLen);
+		binyMsg += cmd->valueLen;
+	}
+
+	return 0;
+}
+
+int initProtocol(Protocol* protocol, short cmdCount)
+{
+	if (protocol == NULL)
+	{
+		return eFormatError;
+	}
+	protocol->header = g_header;
+	protocol->versions = g_versions;
+	protocol->cmdCount = cmdCount;
+
+	protocol->cmdBinaryLen = g_protocolDescribeLen;
+	for (int i = 0; i < cmdCount; i++)
+	{
+		ProtocolCMD* cmd = protocol->pCmd + i;
+		protocol->cmdBinaryLen += (9 + cmd->keyLen + cmd->valueLen);
+	}
+
+	return 0;
+}

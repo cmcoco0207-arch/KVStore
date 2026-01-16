@@ -82,20 +82,19 @@
   </PropertyGroup>
   <ItemGroup>
     <ClCompile Include="base.c" />
-    <ClCompile Include="hash.c" />
     <ClCompile Include="kvstore.c" />
     <ClCompile Include="kvs_array.c" />
     <ClCompile Include="kvs_hash.c" />
     <ClCompile Include="kvs_rbtree.c" />
     <ClCompile Include="kvs_skiptable.c" />
     <ClCompile Include="memPool.c" />
+    <ClCompile Include="protocol.c" />
     <ClCompile Include="reactor.c" />
     <ClCompile Include="serialize.c" />
   </ItemGroup>
   <ItemGroup>
     <None Include="kvstore.excalidraw" />
     <None Include="kvstore1.excalidraw" />
-    <None Include="kvs_hash" />
     <None Include="Makefile" />
     <None Include="Makefile.default" />
     <None Include="README.md" />
@@ -104,6 +103,7 @@
     <ClInclude Include="base.h" />
     <ClInclude Include="kvstore.h" />
     <ClInclude Include="memPool.h" />
+    <ClInclude Include="protocol.h" />
     <ClInclude Include="serialize.h" />
     <ClInclude Include="server.h" />
   </ItemGroup>
