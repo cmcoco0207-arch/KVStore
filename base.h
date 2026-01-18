@@ -1,6 +1,7 @@
 #pragma once
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
 #include "memPool.h"
 
 typedef unsigned int uint;
@@ -50,6 +51,16 @@ typedef struct CharP
 	char* buffer;
 	uint length;
 }CharP;
+
+enum EngineError
+{
+	eNoError = 0,
+
+	eOprError = -100,
+	eExist,
+	eNotExist
+};
+
 
 extern Configuration _config;
 extern int _exitKV;

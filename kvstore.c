@@ -1,27 +1,24 @@
 
 
 
-
+#include <time.h>
 #include "kvstore.h"
 #include "base.h"
 #include "serialize.h"
 #include "protocol.h"
-
-#include <time.h>
+#include "kvRbTree.h"
+#include "kvHash.h"
+#include "kvSkiplist.h"
 
 #if ENABLE_ARRAY
 extern kvs_array_t global_array;
 #endif
 
-#if ENABLE_RBTREE
-extern kvs_rbtree_t global_rbtree;
-#endif
+RBTree g_rbTree;
+HashTable g_hash;
+SkipList g_skipList;
 
-#if ENABLE_HASH
-extern kvs_hash_t global_hash;
-#endif
-
-extern kvs_hash_t kvs_mod_hash;
+RBTree g_rbTreeMod;
 
 
 const char* command[] = {
@@ -56,12 +53,14 @@ enum {
 	KVS_CMD_COUNT,
 };
 
-
-
-const char* response[] = {
-
-};
-
+SerializeBufferInfor* cbOprInfor = NULL;
+int cbOprPos = -1;
+void trCB(CharP* key, CharP* value)
+{
+	memcpy(&cbOprInfor->keys[cbOprPos], key, sizeof(CharP));
+	memcpy(&cbOprInfor->values[cbOprPos], value, sizeof(CharP));
+	cbOprPos++;
+}
 
 int kvs_split_token(char* msg, char* tokens[]) {
 
@@ -101,45 +100,38 @@ void exitKVStore()
 			mallocBufferInfor(bufferInfor.count);
 			for (uint i = 0; i < bufferInfor.count; i++)
 			{
-				bufferInfor.keys[i].buffer = global_array.table[i].key;
-				bufferInfor.keys[i].length = strlen(bufferInfor.keys[i].buffer);
+				bufferInfor.keys[i].buffer = global_array.table[i].key.buffer;
+				bufferInfor.keys[i].length = global_array.table[i].key.length;
 
-				bufferInfor.values[i].buffer = global_array.table[i].value;
-				bufferInfor.values[i].length = strlen(bufferInfor.values[i].buffer);
+				bufferInfor.values[i].buffer = global_array.table[i].value.buffer;
+				bufferInfor.values[i].length = global_array.table[i].value.length;
 			}
 		}
 		break;
 		case eRbtree:
 		{
-			//bufferInfor.count = global_rbtree;
+			bufferInfor.count = (uint)rbTreeSize(&g_rbTreeMod);
 			mallocBufferInfor(bufferInfor.count);
+
+			cbOprInfor = &bufferInfor;
+			cbOprPos = 0;
+			rbTreeTraverse(&g_rbTree, &trCB);
+			cbOprInfor = NULL;
+			cbOprPos = 0;
+			uint pos = 0;
 		}
 		break;
 		case eHash:
 		{
-			bufferInfor.count = global_hash.count;
+			bufferInfor.count = hashCount(&g_hash);
 			mallocBufferInfor(&bufferInfor);
+
+			cbOprInfor = &bufferInfor;
+			cbOprPos = 0;
+			hashTraverse(&g_hash, &trCB);
+			cbOprInfor = NULL;
+			cbOprPos = 0;
 			uint pos = 0;
-			for (uint i = 0; i < global_hash.max_slots; i++)
-			{
-				hashnode_t* hashNode = global_hash.nodes[i];
-				if (hashNode == NULL
-					|| hashNode->key == NULL)
-				{
-					continue;
-				}
-
-				bufferInfor.keys[pos].buffer = hashNode->key;
-				bufferInfor.keys[pos].length = strlen(bufferInfor.keys[pos].buffer);
-
-				bufferInfor.values[pos].buffer = hashNode->value;
-				bufferInfor.values[pos].length = strlen(bufferInfor.values[pos].buffer);
-				pos++;
-				if (pos == bufferInfor.count)
-				{
-					break;
-				}
-			}
 		}
 		break;
 		case eSkipList:
@@ -165,29 +157,16 @@ void exitKVStore()
 
 		SerializeBufferInfor bufferInfor = {};
 		bufferInfor.version = 1;
-		bufferInfor.count = kvs_mod_hash.count;
+		bufferInfor.count = (uint)rbTreeSize(&g_rbTreeMod);
 		mallocBufferInfor(&bufferInfor);
+
+		cbOprInfor = &bufferInfor;
+		cbOprPos = 0;
+		rbTreeTraverse(&g_rbTreeMod, &trCB);
+		cbOprInfor = NULL;
+		cbOprPos = 0;
 		uint pos = 0;
-		for (uint i = 0; i < kvs_mod_hash.max_slots; i++)
-		{
-			hashnode_t* hashNode = kvs_mod_hash.nodes[i];
-			if (hashNode == NULL
-				|| hashNode->key.buffer == NULL)
-			{
-				continue;
-			}
 
-			bufferInfor.keys[pos].buffer = hashNode->key.buffer;
-			bufferInfor.keys[pos].length = strlen(bufferInfor.keys[pos].buffer);
-
-			bufferInfor.values[pos].buffer = hashNode->value.buffer;
-			bufferInfor.values[pos].length = strlen(bufferInfor.values[pos].buffer);
-			pos++;
-			if (pos == bufferInfor.count)
-			{
-				break;
-			}
-		}
 		serializeArrayOut(fileName, &bufferInfor);
 		freeBufferInfor(&bufferInfor);
 	}
@@ -200,7 +179,7 @@ void exitKVStore()
 // tokens[1] : Key
 // tokens[2] : Value
 
-int kvSet(char* key, char* value)
+static int kvSet(CharP* key, CharP* value)
 {
 	int res = -1;
 	switch (_config.structure)
@@ -212,17 +191,17 @@ int kvSet(char* key, char* value)
 	break;
 	case eRbtree:
 	{
-		res = kvs_rbtree_set(&global_rbtree, key, value);
+		res = rbTreeSet(&g_rbTree, key, value);
 	}
 	break;
 	case eHash:
 	{
-		res = kvs_hash_set(&global_hash, key, value);
+		res = hashSet(&g_hash, key, value);
 	}
 	break;
 	case eSkipList:
 	{
-
+		res = skipListSet(&g_skipList, key, value);
 	}
 	break;
 	default:
@@ -230,11 +209,11 @@ int kvSet(char* key, char* value)
 	}
 	if (_config.workMode == eModifi)
 	{
-		kvs_hash_set(&kvs_mod_hash, key, value);
+		hashSet(&g_hash, key, value);
 	}
 	return res;
 }
-char* kvGet(char* key)
+static CharP* kvGet(CharP* key)
 {
 	switch (_config.structure)
 	{
@@ -245,17 +224,17 @@ char* kvGet(char* key)
 	break;
 	case eRbtree:
 	{
-		return kvs_rbtree_get(&global_rbtree, key);
+		return rbTreeGet(&g_rbTree, key);
 	}
 	break;
 	case eHash:
 	{
-		return kvs_hash_get(&global_hash, key);
+		return hashGet(&g_hash, key);
 	}
 	break;
 	case eSkipList:
 	{
-
+		return skipListGet(&g_skipList, key);
 	}
 	break;
 	default:
@@ -263,7 +242,7 @@ char* kvGet(char* key)
 	}
 	return NULL;
 }
-int kvDel(char* key)
+static int kvDel(CharP* key)
 {
 	int res = -1;
 	switch (_config.structure)
@@ -275,17 +254,17 @@ int kvDel(char* key)
 	break;
 	case eRbtree:
 	{
-		res = kvs_rbtree_del(&global_rbtree, key);
+		res = rbTreeDel(&g_rbTree, key);
 	}
 	break;
 	case eHash:
 	{
-		res = kvs_hash_del(&global_hash, key);
+		res = hashDel(&g_hash, key);
 	}
 	break;
 	case eSkipList:
 	{
-
+		res = skipListDel(&g_skipList, key);
 	}
 	break;
 	default:
@@ -293,13 +272,14 @@ int kvDel(char* key)
 	}
 	if (_config.workMode == eModifi)
 	{
-		char* value = (char*)malloc(1);
-		*value = 0;
-		kvs_hash_set(&kvs_mod_hash, key, value);
+		CharP* value = (CharP*)kvs_malloc(sizeof(CharP));
+		value->buffer = NULL;
+		value->length = 0;
+		hashSet(&g_rbTreeMod, key, value);
 	}
 	return res;
 }
-int kvMod(char* key, char* value)
+static int kvMod(CharP* key, CharP* value)
 {
 	int res = -1;
 	switch (_config.structure)
@@ -311,17 +291,17 @@ int kvMod(char* key, char* value)
 	break;
 	case eRbtree:
 	{
-		res = kvs_rbtree_mod(&global_rbtree, key, value);
+		res = rbTreeMod(&g_rbTree, key, value);
 	}
 	break;
 	case eHash:
 	{
-		res = kvs_hash_mod(&global_hash, key, value);
+		res = hashMod(&g_hash, key, value);
 	}
 	break;
 	case eSkipList:
 	{
-
+		res = skipListMod(&g_skipList, key, value);
 	}
 	break;
 	default:
@@ -329,12 +309,12 @@ int kvMod(char* key, char* value)
 	}
 	if (_config.workMode == eModifi)
 	{
-		kvs_hash_set(&kvs_mod_hash, key, value);
-		kvs_hash_mod(&kvs_mod_hash, key, value);
+		rbTreeSet(&g_rbTreeMod, key, value);
+		rbTreeMod(&g_rbTreeMod, key, value);
 	}
 	return res;
 }
-int kvExist(char* key)
+static int kvExist(CharP* key)
 {
 	switch (_config.structure)
 	{
@@ -345,17 +325,17 @@ int kvExist(char* key)
 	break;
 	case eRbtree:
 	{
-		return kvs_rbtree_exist(&global_rbtree, key);
+		return rbTreeExist(&g_rbTree, key);
 	}
 	break;
 	case eHash:
 	{
-		return kvs_hash_exist(&global_hash, key);
+		return hashExist(&g_hash, key);
 	}
 	break;
 	case eSkipList:
 	{
-
+		return skipListExist(&g_skipList, key);
 	}
 	break;
 	default:
@@ -484,7 +464,7 @@ int kvs_protocol(char* msg, int length, char* response) {  //
 }
 
 
-int init_kvengine(void) {
+static int init_kvengine(void) {
 
 	if (_config.structure == eArray)
 	{
@@ -493,18 +473,24 @@ int init_kvengine(void) {
 	}
 	else if (_config.structure == eHash)
 	{
-		memset(&global_hash, 0, sizeof(kvs_hash_t));
-		kvs_hash_create(&global_hash);
+		memset(&g_hash, 0, sizeof(HashTable));
+		hashCreate(&g_hash);
 	}
 	else if (_config.structure == eRbtree)
 	{
-		memset(&global_rbtree, 0, sizeof(kvs_rbtree_t));
-		kvs_rbtree_create(&global_rbtree);
+		memset(&g_rbTree, 0, sizeof(RBTree));
+		rbTreeCreate(&g_rbTree);
 	}
+	else if (_config.structure == eSkipList)
+	{
+		memset(&g_skipList, 0, sizeof(RBTree));
+		skipListCreate(&g_rbTree);
+	}
+
 	if (_config.workMode == eModifi)
 	{
-		memset(&kvs_mod_hash, 0, sizeof(kvs_hash_t));
-		kvs_hash_create(&kvs_mod_hash);
+		memset(&g_rbTreeMod, 0, sizeof(RBTree));
+		rbTreeCreate(&g_rbTreeMod);
 	}
 	if (_config.kvdb != NULL)
 	{
@@ -522,22 +508,26 @@ int init_kvengine(void) {
 	return 0;
 }
 
-void dest_kvengine(void) {
+static void dest_kvengine(void) {
 	if (_config.structure == eArray)
 	{
 		kvs_array_destory(&global_array);
 	}
 	else if (_config.structure == eHash)
 	{
-		kvs_hash_destory(&global_hash);
+		hashDestory(&g_hash);
 	}
 	else if (_config.structure == eRbtree)
 	{
-		kvs_rbtree_destory(&global_rbtree);
+		rbTreeDestory(&g_rbTree);
+	}
+	else if (_config.structure == eSkipList)
+	{
+		skipListDestory(&g_skipList);
 	}
 	if (_config.workMode == eModifi)
 	{
-		kvs_hash_destory(&kvs_mod_hash);
+		rbTreeDestory(&g_rbTreeMod);
 	}
 	if (_config.kvdb != NULL)
 	{
@@ -547,12 +537,12 @@ void dest_kvengine(void) {
 	destroyMemPool(&kv_memPool);
 }
 
-void initConfig(char* configFile)
+static void initConfig(char* configFile)
 {
 	_config.startPort = 8000;
 	_config.portCount = 100;
 	_config.netMode = eRector;
-	_config.structure = eHash;
+	_config.structure = eRbtree;
 	_config.workMode = eAllData;
 	_config.grade = eMaster;
 	_config.kvdb = NULL;
@@ -629,6 +619,6 @@ int main(int argc, char* argv[]) {
 
 	dest_kvengine();
 
-	}
+}
 
 

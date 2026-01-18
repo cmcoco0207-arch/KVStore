@@ -1,7 +1,6 @@
 #include "protocol.h"
 #include "base.h"
 #include <stdio.h>
-#include <stdint.h>
 #include <string.h>
 
 int g_header = 0xaabbeeff;

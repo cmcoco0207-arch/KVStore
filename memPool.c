@@ -140,6 +140,7 @@ void* mallocFromMemPool(MemPool* memPool, uint size)
 	if (memBlock == NULL)
 	{
 		memBlock = (MemBlock*)malloc(sizeof(MemBlock));
+		memBlock->count = tail->count;
 		creatMemBlock(memBlock);
 		tail->nextBlock = memBlock;
 	}

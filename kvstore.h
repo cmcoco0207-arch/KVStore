@@ -1,10 +1,4 @@
 
-
-
-#ifndef __KV_STORE_H__
-#define __KV_STORE_H__
-
-
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -35,9 +29,6 @@ extern int reactor_start(unsigned short port, msg_handler handler);
 //extern int ntyco_start(unsigned short port, msg_handler handler);
 
 
-
-#if ENABLE_ARRAY
-
 typedef struct kvs_array_item_s {
 	CharP key;
 	CharP value;
@@ -61,103 +52,7 @@ int kvs_array_mod(kvs_array_t *inst, CharP*key, CharP*value);
 int kvs_array_exist(kvs_array_t *inst, CharP*key);
 
 
-#endif
 
-
-#if ENABLE_RBTREE
-
-#define RED				1
-#define BLACK 			2
-
-#define ENABLE_KEY_CHAR		1
-
-#if ENABLE_KEY_CHAR
-typedef char* KEY_TYPE;
-#else
-typedef int KEY_TYPE; // key
-#endif
-
-typedef struct _rbtree_node {
-	unsigned char color;
-	struct _rbtree_node *right;
-	struct _rbtree_node *left;
-	struct _rbtree_node *parent;
-	CharP key;
-	CharP value;
-} rbtree_node;
-
-typedef struct _rbtree {
-	rbtree_node *root;
-	rbtree_node *nil;
-} rbtree;
-
-
-typedef struct _rbtree kvs_rbtree_t;
-
-int kvs_rbtree_create(kvs_rbtree_t *inst);
-void kvs_rbtree_destory(kvs_rbtree_t *inst);
-int kvs_rbtree_set(kvs_rbtree_t *inst, CharP*key, CharP*value);
-CharP* kvs_rbtree_get(kvs_rbtree_t *inst, CharP*key);
-int kvs_rbtree_del(kvs_rbtree_t *inst, CharP*key);
-int kvs_rbtree_mod(kvs_rbtree_t *inst, CharP*key, CharP*value);
-int kvs_rbtree_exist(kvs_rbtree_t *inst, CharP*key);
-
-
-
-#endif
-
-
-#if ENABLE_HASH
-
-#define MAX_KEY_LEN	4096
-#define MAX_VALUE_LEN	4096
-#define MAX_TABLE_SIZE	1000000
-
-#define ENABLE_KEY_POINTER	1
-
-
-typedef struct hashnode_s {
-#if ENABLE_KEY_POINTER
-	CharP key;
-	CharP value;
-#else
-	char key[MAX_KEY_LEN];
-	char value[MAX_VALUE_LEN];
-#endif
-	struct hashnode_s *next;
-	
-} hashnode_t;
-
-
-typedef struct hashtable_s {
-
-	hashnode_t **nodes; //* change **, 
-
-	int max_slots;
-	int count;
-
-} hashtable_t;
-
-typedef struct hashtable_s kvs_hash_t;
-
-
-int kvs_hash_create(kvs_hash_t *hash);
-void kvs_hash_destory(kvs_hash_t *hash);
-int kvs_hash_set(hashtable_t *hash, CharP *key, CharP*value);
-CharP* kvs_hash_get(kvs_hash_t *hash, CharP*key);
-int kvs_hash_mod(kvs_hash_t *hash, CharP*key, CharP*value);
-int kvs_hash_del(kvs_hash_t *hash, CharP*key);
-int kvs_hash_exist(kvs_hash_t *hash, CharP*key);
-
-
-#endif
-
-
-
-
-
-
-#endif
 
 
 

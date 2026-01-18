@@ -82,11 +82,11 @@
   </PropertyGroup>
   <ItemGroup>
     <ClCompile Include="base.c" />
+    <ClCompile Include="kvHash.c" />
+    <ClCompile Include="kvRbTree.c" />
+    <ClCompile Include="kvSkiplist.c" />
     <ClCompile Include="kvstore.c" />
     <ClCompile Include="kvs_array.c" />
-    <ClCompile Include="kvs_hash.c" />
-    <ClCompile Include="kvs_rbtree.c" />
-    <ClCompile Include="kvs_skiptable.c" />
     <ClCompile Include="memPool.c" />
     <ClCompile Include="protocol.c" />
     <ClCompile Include="reactor.c" />
@@ -101,11 +101,16 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="base.h" />
+    <ClInclude Include="kvHash.h" />
+    <ClInclude Include="kvRbTree.h" />
+    <ClInclude Include="kvSkiplist.h" />
     <ClInclude Include="kvstore.h" />
     <ClInclude Include="memPool.h" />
     <ClInclude Include="protocol.h" />
     <ClInclude Include="serialize.h" />
     <ClInclude Include="server.h" />
+    <ClInclude Include="tree.h" />
+    <ClInclude Include="uthash.h" />
   </ItemGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <Link>

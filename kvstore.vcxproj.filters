@@ -1,16 +1,24 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
-    <ClCompile Include="kvs_array.c" />
-    <ClCompile Include="kvs_hash.c" />
-    <ClCompile Include="kvs_rbtree.c" />
     <ClCompile Include="kvstore.c" />
     <ClCompile Include="reactor.c" />
-    <ClCompile Include="kvs_skiptable.c" />
     <ClCompile Include="serialize.c" />
     <ClCompile Include="base.c" />
     <ClCompile Include="memPool.c" />
     <ClCompile Include="protocol.c" />
+    <ClCompile Include="kvRbTree.c">
+      <Filter>DataEngine</Filter>
+    </ClCompile>
+    <ClCompile Include="kvs_array.c">
+      <Filter>DataEngine</Filter>
+    </ClCompile>
+    <ClCompile Include="kvHash.c">
+      <Filter>DataEngine</Filter>
+    </ClCompile>
+    <ClCompile Include="kvSkiplist.c">
+      <Filter>DataEngine</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <None Include="kvstore.excalidraw" />
@@ -26,5 +34,25 @@
     <ClInclude Include="base.h" />
     <ClInclude Include="memPool.h" />
     <ClInclude Include="protocol.h" />
+    <ClInclude Include="uthash.h">
+      <Filter>DataEngine</Filter>
+    </ClInclude>
+    <ClInclude Include="kvRbTree.h">
+      <Filter>DataEngine</Filter>
+    </ClInclude>
+    <ClInclude Include="tree.h">
+      <Filter>DataEngine</Filter>
+    </ClInclude>
+    <ClInclude Include="kvHash.h">
+      <Filter>DataEngine</Filter>
+    </ClInclude>
+    <ClInclude Include="kvSkiplist.h">
+      <Filter>DataEngine</Filter>
+    </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="DataEngine">
+      <UniqueIdentifier>{b9098884-271c-4d37-b4bc-6ddc219e48c1}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
 </Project>
