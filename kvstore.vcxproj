@@ -89,6 +89,7 @@
     <ClCompile Include="kvs_array.c" />
     <ClCompile Include="memPool.c" />
     <ClCompile Include="protocol.c" />
+    <ClCompile Include="RBMap.c" />
     <ClCompile Include="reactor.c" />
     <ClCompile Include="serialize.c" />
   </ItemGroup>
@@ -107,6 +108,7 @@
     <ClInclude Include="kvstore.h" />
     <ClInclude Include="memPool.h" />
     <ClInclude Include="protocol.h" />
+    <ClInclude Include="RBMap.h" />
     <ClInclude Include="serialize.h" />
     <ClInclude Include="server.h" />
     <ClInclude Include="tree.h" />

@@ -2,11 +2,9 @@
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <ClCompile Include="kvstore.c" />
-    <ClCompile Include="reactor.c" />
     <ClCompile Include="serialize.c" />
     <ClCompile Include="base.c" />
     <ClCompile Include="memPool.c" />
-    <ClCompile Include="protocol.c" />
     <ClCompile Include="kvRbTree.c">
       <Filter>DataEngine</Filter>
     </ClCompile>
@@ -19,6 +17,15 @@
     <ClCompile Include="kvSkiplist.c">
       <Filter>DataEngine</Filter>
     </ClCompile>
+    <ClCompile Include="protocol.c">
+      <Filter>Protocol</Filter>
+    </ClCompile>
+    <ClCompile Include="RBMap.c">
+      <Filter>DataEngine</Filter>
+    </ClCompile>
+    <ClCompile Include="reactor.c">
+      <Filter>Network</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <None Include="kvstore.excalidraw" />
@@ -29,11 +36,9 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="kvstore.h" />
-    <ClInclude Include="server.h" />
     <ClInclude Include="serialize.h" />
     <ClInclude Include="base.h" />
     <ClInclude Include="memPool.h" />
-    <ClInclude Include="protocol.h" />
     <ClInclude Include="uthash.h">
       <Filter>DataEngine</Filter>
     </ClInclude>
@@ -49,10 +54,25 @@
     <ClInclude Include="kvSkiplist.h">
       <Filter>DataEngine</Filter>
     </ClInclude>
+    <ClInclude Include="protocol.h">
+      <Filter>Protocol</Filter>
+    </ClInclude>
+    <ClInclude Include="RBMap.h">
+      <Filter>DataEngine</Filter>
+    </ClInclude>
+    <ClInclude Include="server.h">
+      <Filter>Network</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <Filter Include="DataEngine">
       <UniqueIdentifier>{b9098884-271c-4d37-b4bc-6ddc219e48c1}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Protocol">
+      <UniqueIdentifier>{7b43f108-1f12-403e-9b86-fe9e70b3bdd6}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Network">
+      <UniqueIdentifier>{9e2db7d2-3af4-4665-b524-7e1dabf3d0ed}</UniqueIdentifier>
     </Filter>
   </ItemGroup>
 </Project>

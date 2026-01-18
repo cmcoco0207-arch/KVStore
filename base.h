@@ -49,7 +49,7 @@ typedef struct Configuration //≈‰÷√–≈œ¢
 typedef struct CharP
 {
 	char* buffer;
-	uint length;
+	size_t length;
 }CharP;
 
 enum EngineError

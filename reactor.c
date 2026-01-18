@@ -16,13 +16,15 @@
 
 #include "server.h"
 #include "base.h"
-
+#include "RBMap.h"
+#include "protocol.h"
 #define CONNECTION_SIZE			1024 // 1024 * 1024
 
 #define MAX_PORTS			20
 
 #define TIME_SUB_MS(tv1, tv2)  ((tv1.tv_sec - tv2.tv_sec) * 1000 + (tv1.tv_usec - tv2.tv_usec) / 1000)
 
+RBMap g_fdMsgCacheMap;
 
 
 #if ENABLE_KVSTORE
@@ -33,6 +35,66 @@ static msg_handler kvs_handler;
 
 int kvs_request(struct conn *c) {
 
+	int used = 0;
+	Protocol prot = {};
+	int res = analysisProtocol(c->rbuffer, c->rlength, &prot, &used);
+	if (res != 0)
+	{
+		if (res == eLengthError)
+		{
+			CharP* cacheMsg = mapGetValue(&g_fdMsgCacheMap, c->fd);
+			if (cacheMsg->length != 0)
+			{
+				size_t len = cacheMsg->length + c->rlength;
+				char* newBuffer = (char*)kvs_malloc(len);
+				memset(newBuffer, 0, len);
+				memcpy(newBuffer, cacheMsg->buffer, cacheMsg->length);
+				memcpy(newBuffer + cacheMsg->length, c->rbuffer, c->rlength);
+				destroyChar(cacheMsg);
+				cacheMsg->length = len;
+				cacheMsg->buffer = newBuffer;
+			}
+			else
+			{
+				size_t len = c->rlength;
+				char* newBuffer = (char*)kvs_malloc(len);
+				memcpy(newBuffer, c->rbuffer, c->rlength);
+				cacheMsg->length = len;
+				cacheMsg->buffer = newBuffer;
+			}
+		}
+		return 0;//异常数据不保存
+	}
+	if (used != c->rlength)//有未解析的数据
+	{
+		CharP* cacheMsg = mapGetValue(&g_fdMsgCacheMap, c->fd);
+		size_t surplusLen = used - c->rlength;
+		if (cacheMsg->length != 0)
+		{
+			size_t len = cacheMsg->length + surplusLen;
+			char* newBuffer = (char*)kvs_malloc(len);
+			memset(newBuffer, 0, len);
+			memcpy(newBuffer, cacheMsg->buffer, cacheMsg->length);
+
+			memcpy(newBuffer + cacheMsg->length, c->rbuffer + used, surplusLen);
+			destroyChar(cacheMsg);
+			cacheMsg->length = len;
+			cacheMsg->buffer = newBuffer;
+		}
+		else
+		{
+			char* newBuffer = (char*)kvs_malloc(surplusLen);
+			memcpy(newBuffer, c->rbuffer + used, surplusLen);
+			cacheMsg->length = surplusLen;
+			cacheMsg->buffer = newBuffer;
+		}
+	}
+
+	for (int i = 0; i < prot.cmdCount; i++)
+	{
+		ProtocolCMD* cmd = prot.pCmd + i;
+
+	}
 	c->wlength = kvs_handler(c->rbuffer, c->rlength, c->wbuffer);
 
 }
@@ -140,6 +202,7 @@ int recv_cb(int fd) {
 	int count = recv(fd, conn_list[fd].rbuffer, BUFFER_LENGTH, 0);
 	if (count == 0) { // disconnect
 		//printf("client disconnect: %d\n", fd);
+		mapDel(&g_fdMsgCacheMap, fd);
 		close(fd);
 
 		epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL); // unfinished
@@ -257,6 +320,8 @@ int r_init_server(unsigned short port) {
 
 int reactor_start(unsigned short port, msg_handler handler) {
 
+	mapCreate(&g_fdMsgCacheMap);
+
 	//unsigned short port = 2000;
 	kvs_handler = handler;
 
@@ -313,6 +378,7 @@ int reactor_start(unsigned short port, msg_handler handler) {
 			close(serverFds[i]);
 	}
 	free(serverFds);
+	mapDestory(&g_fdMsgCacheMap);
 }
 
 

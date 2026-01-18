@@ -9,10 +9,11 @@
 #include "kvRbTree.h"
 #include "kvHash.h"
 #include "kvSkiplist.h"
-
+#include"RBMap.h"
 #if ENABLE_ARRAY
 extern kvs_array_t global_array;
 #endif
+
 
 RBTree g_rbTree;
 HashTable g_hash;
@@ -445,10 +446,6 @@ int kvs_filter_protocol(char** tokens, int count, char* response) {
  */
 
 int kvs_protocol(char* msg, int length, char* response) {  //
-
-	// SET Key Value
-	// GET Key
-	// DEL Key
 	if (msg == NULL || length <= 0 || response == NULL) return -1;
 
 	//printf("recv %d : %s\n", length, msg);
@@ -505,6 +502,8 @@ static int init_kvengine(void) {
 		}
 		freeBufferInfor(&bufferInfor);
 	}
+
+
 	return 0;
 }
 
@@ -534,7 +533,6 @@ static void dest_kvengine(void) {
 		free(_config.kvdb);
 		_config.kvdb = NULL;
 	}
-	destroyMemPool(&kv_memPool);
 }
 
 static void initConfig(char* configFile)
@@ -618,6 +616,7 @@ int main(int argc, char* argv[]) {
 #endif
 
 	dest_kvengine();
+	destroyMemPool(&kv_memPool);
 
 }
 

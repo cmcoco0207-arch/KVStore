@@ -17,7 +17,7 @@ static void freeRBNode(RBTreeNode* node)
 	{
 		destroyChar(&node->key);
 		destroyChar(&node->value);
-		free(node);
+		kvs_free(node);
 	}
 }
 
