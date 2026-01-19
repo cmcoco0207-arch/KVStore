@@ -82,6 +82,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ClCompile Include="base.c" />
+    <ClCompile Include="dispatcher.c" />
     <ClCompile Include="kvHash.c" />
     <ClCompile Include="kvRbTree.c" />
     <ClCompile Include="kvSkiplist.c" />
@@ -102,6 +103,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="base.h" />
+    <ClInclude Include="dispatcher.h" />
     <ClInclude Include="kvHash.h" />
     <ClInclude Include="kvRbTree.h" />
     <ClInclude Include="kvSkiplist.h" />

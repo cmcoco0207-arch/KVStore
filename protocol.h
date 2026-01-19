@@ -7,6 +7,7 @@ typedef enum CMDType
 	eCmdDel,
 	eCmdMod,
 	eCmdExist,
+	eCmdReply
 }CMDType;
 
 typedef enum Error

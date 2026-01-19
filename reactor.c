@@ -16,7 +16,6 @@
 
 #include "server.h"
 #include "base.h"
-#include "RBMap.h"
 #include "protocol.h"
 #define CONNECTION_SIZE			1024 // 1024 * 1024
 
@@ -24,79 +23,33 @@
 
 #define TIME_SUB_MS(tv1, tv2)  ((tv1.tv_sec - tv2.tv_sec) * 1000 + (tv1.tv_usec - tv2.tv_usec) / 1000)
 
-RBMap g_fdMsgCacheMap;
 
 
 #if ENABLE_KVSTORE
 
-typedef int (*msg_handler)(char *msg, int length, char *response);
+typedef int (*msg_handler)(int key, CharP* msg, char** response, int* replyLen);
 
 static msg_handler kvs_handler;
 
 int kvs_request(struct conn *c) {
 
-	int used = 0;
-	Protocol prot = {};
-	int res = analysisProtocol(c->rbuffer, c->rlength, &prot, &used);
-	if (res != 0)
-	{
-		if (res == eLengthError)
-		{
-			CharP* cacheMsg = mapGetValue(&g_fdMsgCacheMap, c->fd);
-			if (cacheMsg->length != 0)
-			{
-				size_t len = cacheMsg->length + c->rlength;
-				char* newBuffer = (char*)kvs_malloc(len);
-				memset(newBuffer, 0, len);
-				memcpy(newBuffer, cacheMsg->buffer, cacheMsg->length);
-				memcpy(newBuffer + cacheMsg->length, c->rbuffer, c->rlength);
-				destroyChar(cacheMsg);
-				cacheMsg->length = len;
-				cacheMsg->buffer = newBuffer;
-			}
-			else
-			{
-				size_t len = c->rlength;
-				char* newBuffer = (char*)kvs_malloc(len);
-				memcpy(newBuffer, c->rbuffer, c->rlength);
-				cacheMsg->length = len;
-				cacheMsg->buffer = newBuffer;
-			}
-		}
-		return 0;//异常数据不保存
-	}
-	if (used != c->rlength)//有未解析的数据
-	{
-		CharP* cacheMsg = mapGetValue(&g_fdMsgCacheMap, c->fd);
-		size_t surplusLen = used - c->rlength;
-		if (cacheMsg->length != 0)
-		{
-			size_t len = cacheMsg->length + surplusLen;
-			char* newBuffer = (char*)kvs_malloc(len);
-			memset(newBuffer, 0, len);
-			memcpy(newBuffer, cacheMsg->buffer, cacheMsg->length);
+	CharP msg = {};
+	msg.buffer = c->rbuffer;
+	msg.length = c->rlength;
 
-			memcpy(newBuffer + cacheMsg->length, c->rbuffer + used, surplusLen);
-			destroyChar(cacheMsg);
-			cacheMsg->length = len;
-			cacheMsg->buffer = newBuffer;
-		}
-		else
-		{
-			char* newBuffer = (char*)kvs_malloc(surplusLen);
-			memcpy(newBuffer, c->rbuffer + used, surplusLen);
-			cacheMsg->length = surplusLen;
-			cacheMsg->buffer = newBuffer;
-		}
+	char* response = NULL;
+	int responseLen = 0;
+	int res = kvs_handler(c->fd, &msg, &response, &responseLen);
+	if (res != eNoError)
+	{
+		return -1;
 	}
 
-	for (int i = 0; i < prot.cmdCount; i++)
-	{
-		ProtocolCMD* cmd = prot.pCmd + i;
+	assert(responseLen <= BUFFER_LENGTH);	
+	memcpy(c->wbuffer, response, responseLen);
+	c->wlength = responseLen;
 
-	}
-	c->wlength = kvs_handler(c->rbuffer, c->rlength, c->wbuffer);
-
+	return eNoError;
 }
 
 int kvs_response(struct conn *c) {
@@ -201,13 +154,11 @@ int recv_cb(int fd) {
 	memset(conn_list[fd].rbuffer, 0, BUFFER_LENGTH );
 	int count = recv(fd, conn_list[fd].rbuffer, BUFFER_LENGTH, 0);
 	if (count == 0) { // disconnect
-		//printf("client disconnect: %d\n", fd);
-		mapDel(&g_fdMsgCacheMap, fd);
 		close(fd);
 
 		epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL); // unfinished
 
-		return 0;
+		/*return 0;*/
 	} else if (count < 0) { // 
 
 		printf("count: %d, errno: %d, %s\n", count, errno, strerror(errno));
@@ -238,12 +189,12 @@ int recv_cb(int fd) {
 
 #elif ENABLE_KVSTORE
 
-	kvs_request(&conn_list[fd]);
+	int res = kvs_request(&conn_list[fd]);
 
 #endif
 
-
-	set_event(fd, EPOLLOUT, 0);
+	if(res == eNoError)
+		set_event(fd, EPOLLOUT, 0);
 
 	return count;
 }
@@ -286,6 +237,19 @@ int send_cb(int fd) {
 
 	if (conn_list[fd].wlength != 0) {
 		count = send(fd, conn_list[fd].wbuffer, conn_list[fd].wlength, MSG_NOSIGNAL);
+		if (count < conn_list[fd].wlength)
+		{
+			int len = conn_list[fd].wlength - count;
+			char* newBuffer = (char*)kvs_malloc(sizeof(len));
+			memset(newBuffer, 0, len);
+			memcpy(newBuffer, conn_list[fd].wbuffer + count, len);
+			
+			memset(conn_list[fd].wbuffer, 0, BUFFER_LENGTH);
+			memcpy(conn_list[fd].wbuffer, newBuffer, len);
+			conn_list[fd].wlength = len;
+			kvs_free(newBuffer);
+			set_event(fd, EPOLLOUT, 0);
+		}
 	}
 	
 	set_event(fd, EPOLLIN, 0);
@@ -319,8 +283,6 @@ int r_init_server(unsigned short port) {
 }
 
 int reactor_start(unsigned short port, msg_handler handler) {
-
-	mapCreate(&g_fdMsgCacheMap);
 
 	//unsigned short port = 2000;
 	kvs_handler = handler;
@@ -378,7 +340,6 @@ int reactor_start(unsigned short port, msg_handler handler) {
 			close(serverFds[i]);
 	}
 	free(serverFds);
-	mapDestory(&g_fdMsgCacheMap);
 }
 
 

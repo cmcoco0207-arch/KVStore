@@ -2,9 +2,6 @@
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <ClCompile Include="kvstore.c" />
-    <ClCompile Include="serialize.c" />
-    <ClCompile Include="base.c" />
-    <ClCompile Include="memPool.c" />
     <ClCompile Include="kvRbTree.c">
       <Filter>DataEngine</Filter>
     </ClCompile>
@@ -26,6 +23,18 @@
     <ClCompile Include="reactor.c">
       <Filter>Network</Filter>
     </ClCompile>
+    <ClCompile Include="dispatcher.c">
+      <Filter>Protocol</Filter>
+    </ClCompile>
+    <ClCompile Include="base.c">
+      <Filter>Base</Filter>
+    </ClCompile>
+    <ClCompile Include="memPool.c">
+      <Filter>Base</Filter>
+    </ClCompile>
+    <ClCompile Include="serialize.c">
+      <Filter>Base</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <None Include="kvstore.excalidraw" />
@@ -36,9 +45,6 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="kvstore.h" />
-    <ClInclude Include="serialize.h" />
-    <ClInclude Include="base.h" />
-    <ClInclude Include="memPool.h" />
     <ClInclude Include="uthash.h">
       <Filter>DataEngine</Filter>
     </ClInclude>
@@ -63,6 +69,18 @@
     <ClInclude Include="server.h">
       <Filter>Network</Filter>
     </ClInclude>
+    <ClInclude Include="dispatcher.h">
+      <Filter>Protocol</Filter>
+    </ClInclude>
+    <ClInclude Include="base.h">
+      <Filter>Base</Filter>
+    </ClInclude>
+    <ClInclude Include="memPool.h">
+      <Filter>Base</Filter>
+    </ClInclude>
+    <ClInclude Include="serialize.h">
+      <Filter>Base</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <Filter Include="DataEngine">
@@ -73,6 +91,9 @@
     </Filter>
     <Filter Include="Network">
       <UniqueIdentifier>{9e2db7d2-3af4-4665-b524-7e1dabf3d0ed}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Base">
+      <UniqueIdentifier>{01fee0bb-2b8e-4862-8084-77cf97a51904}</UniqueIdentifier>
     </Filter>
   </ItemGroup>
 </Project>

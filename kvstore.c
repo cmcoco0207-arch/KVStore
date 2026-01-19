@@ -5,11 +5,12 @@
 #include "kvstore.h"
 #include "base.h"
 #include "serialize.h"
-#include "protocol.h"
 #include "kvRbTree.h"
 #include "kvHash.h"
 #include "kvSkiplist.h"
 #include"RBMap.h"
+#include "dispatcher.h"
+
 #if ENABLE_ARRAY
 extern kvs_array_t global_array;
 #endif
@@ -445,6 +446,11 @@ int kvs_filter_protocol(char** tokens, int count, char* response) {
  * @return : length of response
  */
 
+CharP kvsEventCB(ProtocolCMD* cmd)
+{
+
+}
+
 int kvs_protocol(char* msg, int length, char* response) {  //
 	if (msg == NULL || length <= 0 || response == NULL) return -1;
 
@@ -606,9 +612,9 @@ int main(int argc, char* argv[]) {
 
 	init_kvengine();
 
-
+	registerEventInputCB(kvsEventCB);
 #if (NETWORK_SELECT == NETWORK_REACTOR)
-	reactor_start(port, kvs_protocol);  //
+	reactor_start(port, msgInputCB);  //
 #elif (NETWORK_SELECT == NETWORK_PROACTOR)
 	ntyco_start(port, kvs_protocol);
 #elif (NETWORK_SELECT == NETWORK_NTYCO)
