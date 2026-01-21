@@ -1,3 +1,4 @@
+#pragma once
 
 #include <stdio.h>
 #include <string.h>
@@ -21,7 +22,7 @@
 #define ENABLE_HASH			1
 
 
-typedef int (*msg_handler)(char *msg, int length, char *response);
+typedef int (*msg_handler)(int key, CharP* msg, char** response, int* replyLen);
 
 
 extern int reactor_start(unsigned short port, msg_handler handler);

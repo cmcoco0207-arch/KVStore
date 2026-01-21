@@ -7,7 +7,9 @@ typedef enum CMDType
 	eCmdDel,
 	eCmdMod,
 	eCmdExist,
-	eCmdReply
+	eCmdReply,
+	eCmdClose,
+	eCmdError
 }CMDType;
 
 typedef enum Error
@@ -29,7 +31,7 @@ typedef struct Protocol
 	int header;
 	short versions;
 	short cmdCount;
-	int cmdBinaryLen;	
+	int cmdBinaryLen;
 	ProtocolCMD* pCmd;
 }Protocol;
 

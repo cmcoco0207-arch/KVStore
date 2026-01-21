@@ -1,8 +1,8 @@
 #pragma once
-#include "reactor.c"
 #include "protocol.h"
+#include"base.h"
 
-typedef CharP(*EventInputCB)(ProtocolCMD*);
+typedef int(*EventInputCB)(ProtocolCMD*,CharP*);
 
 
 int msgInputCB(int key, CharP* msg, char** response, int* replyLen);

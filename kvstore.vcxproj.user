@@ -5,5 +5,13 @@
     <DebuggerFlavor>LinuxDebugger</DebuggerFlavor>
     <RemoteDebuggingTarget>-70191802;192.168.48.129 (username=, port=22, authentication=Password)</RemoteDebuggingTarget>
     <RemoteTarget>-70191802;192.168.48.129 (username=, port=22, authentication=Password)</RemoteTarget>
+    <PreLaunchCommand>export LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2</PreLaunchCommand>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <RemoteTarget>-70191802;192.168.48.129 (username=, port=22, authentication=Password)</RemoteTarget>
+    <RemoteDebuggerCommandArguments>./config.ini</RemoteDebuggerCommandArguments>
+    <DebuggerFlavor>LinuxDebugger</DebuggerFlavor>
+    <RemoteDebuggingTarget>-70191802;192.168.48.129 (username=, port=22, authentication=Password)</RemoteDebuggingTarget>
+    <PreLaunchCommand>export LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2</PreLaunchCommand>
   </PropertyGroup>
 </Project>

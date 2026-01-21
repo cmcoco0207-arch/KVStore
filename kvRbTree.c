@@ -49,8 +49,10 @@ int rbTreeSet(RBTree* inst, CharP* key, CharP* value)
 		RBTreeNode* newNode = (RBTreeNode*)kvs_malloc(sizeof(RBTreeNode));
 		if (newNode == NULL)
 			return eOprError;
+		memset(newNode, 0, sizeof(RBTreeNode));
 		copyChar(&newNode->key, key);
 		copyChar(&newNode->value, value);
+		int size = rbTreeSize(inst);
 		RB_INSERT(RBTree, inst, newNode);
 		return 0;
 	}

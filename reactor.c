@@ -1,3 +1,4 @@
+#pragma once
 
 
 
@@ -49,6 +50,7 @@ int kvs_request(struct conn *c) {
 	memcpy(c->wbuffer, response, responseLen);
 	c->wlength = responseLen;
 
+	kvs_free(response);
 	return eNoError;
 }
 

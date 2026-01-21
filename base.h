@@ -2,6 +2,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#include<assert.h>
+#include <stdlib.h>
+
 #include "memPool.h"
 
 typedef unsigned int uint;
@@ -75,3 +78,5 @@ void destroyChar(CharP* p);
 //会重新分配des的buffer
 int copyChar(CharP* des, CharP* src);
 int isSameChar(CharP* a, CharP* b);
+
+double getTimesMs();

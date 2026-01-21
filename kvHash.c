@@ -30,7 +30,7 @@ int hashSet(HashTable* hash, CharP* key, CharP* value)
 		s = (HashNode*)kvs_malloc(sizeof(HashNode));
 		if (!s)
 			return eOprError;
-
+		memset(s, 0, sizeof(HashNode));
 		if (copyChar(&s->key, key) != 0
 			|| copyChar(&s->value, value) != 0)
 		{

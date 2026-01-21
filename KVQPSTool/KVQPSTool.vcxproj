@@ -78,8 +78,10 @@
   <PropertyGroup Label="UserMacros" />
   <ItemGroup>
     <ClCompile Include="main.cpp" />
+    <ClCompile Include="protocol.c" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="protocol.h" />
     <ClInclude Include="RandomStringGenerator.hpp" />
   </ItemGroup>
   <ItemGroup>

@@ -1,5 +1,5 @@
 #include "serialize.h"
-
+#include<stdlib.h>
 int serializeVersion = 1;
 
 void mallocBufferInfor(SerializeBufferInfor* bufferInfor)

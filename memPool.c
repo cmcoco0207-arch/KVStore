@@ -1,5 +1,6 @@
 #include "memPool.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include<assert.h>
 
 void creatMemBlock(MemBlock* memBlock)
@@ -81,6 +82,11 @@ void creatMemPool(MemPool* memPool, uint preassignCount)
 	memPool->mem4096->count = preassignCount;
 	creatMemBlock(memPool->mem4096);
 
+	memPool->mem8192 = (MemBlock*)malloc(sizeof(MemBlock));
+	memPool->mem8192->singleSie = 8192;
+	memPool->mem8192->count = preassignCount / 2;
+	creatMemBlock(memPool->mem8192);
+
 	memPool->memBlocks[0] = memPool->mem16;
 	memPool->memBlocks[1] = memPool->mem32;
 	memPool->memBlocks[2] = memPool->mem64;
@@ -90,6 +96,7 @@ void creatMemPool(MemPool* memPool, uint preassignCount)
 	memPool->memBlocks[6] = memPool->mem1024;
 	memPool->memBlocks[7] = memPool->mem2048;
 	memPool->memBlocks[8] = memPool->mem4096;
+	memPool->memBlocks[9] = memPool->mem8192;
 }
 
 void destroyMemPool(MemPool* memPool)
@@ -103,8 +110,9 @@ void destroyMemPool(MemPool* memPool)
 	freeMemBlock(memPool->mem1024);
 	freeMemBlock(memPool->mem2048);
 	freeMemBlock(memPool->mem4096);
+	freeMemBlock(memPool->mem8192);
 
-	memset(memPool->memBlocks, 0, sizeof(MemBlock*) * 9);
+	memset(memPool->memBlocks, 0, sizeof(MemBlock*) * 10);
 }
 
 void* mallocFromMemPool(MemPool* memPool, uint size)
@@ -113,7 +121,7 @@ void* mallocFromMemPool(MemPool* memPool, uint size)
 	{
 		return NULL;
 	}
-	if (size > 4096)
+	if (size > 8192)
 	{
 		return malloc(size);
 	}
@@ -160,7 +168,7 @@ void freeFromMemPool(MemPool* memPool, void* p)
 	MemBlock* memBlock = NULL;
 
 	char vaild = 0;
-	for (uint i = 0; i < 9; i++)
+	for (uint i = 0; i < 10; i++)
 	{
 		memBlock = memPool->memBlocks[i];
 		assert(memBlock != NULL);

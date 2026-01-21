@@ -31,6 +31,7 @@ CharP* mapGetValue(RBMap* inst, int key)
 	if (res == NULL)
 	{
 		res = (MapNode*)kvs_malloc(sizeof(MapNode));
+		memset(res, 0, sizeof(MapNode));
 		res->key = key;
 		res->value.buffer = NULL;
 		RB_INSERT(RBMap, inst, res);
@@ -40,7 +41,7 @@ CharP* mapGetValue(RBMap* inst, int key)
 
 void mapDel(RBMap* inst, int key)
 {
-	MapNode temp;
+	MapNode temp = {};
 	temp.key = key;
 	MapNode* res = RB_FIND(RBMap, inst, &temp);
 	if (res) {

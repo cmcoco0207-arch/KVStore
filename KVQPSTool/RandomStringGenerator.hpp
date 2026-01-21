@@ -16,7 +16,8 @@ public:
 		std::string charset =
 		"0123456789"
 		"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-		"abcdefghijklmnopqrstuvwxyz")
+		"abcdefghijklmnopqrstuvwxyz"
+	    "\r\n\t\0")
 		: minLen_(minLen)
 		, maxLen_(maxLen)
 		, charset_(std::move(charset))

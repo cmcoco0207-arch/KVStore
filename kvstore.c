@@ -1,9 +1,9 @@
 
 
-
-#include <time.h>
+#pragma once
+#define _GNU_SOURCE
+#include <dlfcn.h>
 #include "kvstore.h"
-#include "base.h"
 #include "serialize.h"
 #include "kvRbTree.h"
 #include "kvHash.h"
@@ -22,39 +22,6 @@ SkipList g_skipList;
 
 RBTree g_rbTreeMod;
 
-
-const char* command[] = {
-	"SET", "GET", "DEL", "MOD", "EXIST",
-	"KVCLOSE"
-};
-
-enum {
-	KVS_CMD_START = 0,
-	// array
-	KVS_CMD_SET = KVS_CMD_START,
-	KVS_CMD_GET,
-	KVS_CMD_DEL,
-	KVS_CMD_MOD,
-	KVS_CMD_EXIST,
-	// rbtree
-	//KVS_CMD_RSET,
-	//KVS_CMD_RGET,
-	//KVS_CMD_RDEL,
-	//KVS_CMD_RMOD,
-	//KVS_CMD_REXIST,
-	//// hash
-	//KVS_CMD_HSET,
-	//KVS_CMD_HGET,
-	//KVS_CMD_HDEL,
-	//KVS_CMD_HMOD,
-	//KVS_CMD_HEXIST,
-
-	//Control CMD
-	KVS_CMD_CLOSE,
-
-	KVS_CMD_COUNT,
-};
-
 SerializeBufferInfor* cbOprInfor = NULL;
 int cbOprPos = -1;
 void trCB(CharP* key, CharP* value)
@@ -62,23 +29,6 @@ void trCB(CharP* key, CharP* value)
 	memcpy(&cbOprInfor->keys[cbOprPos], key, sizeof(CharP));
 	memcpy(&cbOprInfor->values[cbOprPos], value, sizeof(CharP));
 	cbOprPos++;
-}
-
-int kvs_split_token(char* msg, char* tokens[]) {
-
-	if (msg == NULL || tokens == NULL) return -1;
-
-	int idx = 0;
-	char* token = strtok(msg, " ");
-
-	while (token != NULL) {
-		//printf("idx: %d, %s\n", idx, token);
-
-		tokens[idx++] = token;
-		token = strtok(NULL, " ");
-	}
-
-	return idx;
 }
 
 void exitKVStore()
@@ -346,125 +296,116 @@ static int kvExist(CharP* key)
 	return -1;
 }
 
-int kvs_filter_protocol(char** tokens, int count, char* response) {
-
-	if (tokens[0] == NULL || count == 0 || response == NULL) return -1;
-
-	int cmd = KVS_CMD_START;
-	for (cmd = KVS_CMD_START; cmd < KVS_CMD_COUNT; cmd++) {
-		if (strcmp(tokens[0], command[cmd]) == 0) {
-			break;
-		}
+int kvsEventCB(ProtocolCMD* cmd, CharP* reply)
+{
+	if (cmd == NULL
+		|| reply == NULL)
+	{
+		return eOprError;
 	}
 
-	int length = 0;
-	int ret = 0;
-	char* key = tokens[1];
-	char* value = tokens[2];
+	CharP res = {};
 
-	switch (cmd) {
-	case KVS_CMD_CLOSE:
+	CharP key = { .buffer = cmd->key,.length = cmd->keyLen };
+	CharP value = { .buffer = cmd->vlaue,.length = cmd->valueLen };
+
+	int ret = -1;
+	switch (cmd->type)
+	{
+	case eCmdSet:
+	{
+		ret = kvSet(&key, &value);
+		if (ret == 0)
+		{
+			char* resMsg = "OK";
+			res.length = strlen(resMsg);
+			res.buffer = (char*)kvs_malloc(res.length);
+			memcpy(res.buffer, resMsg, res.length);
+		}
+	}
+	break;
+	case eCmdGet:
+	{
+		CharP* result = kvGet(&key);
+		if (result != NULL)
+		{
+			ret = 0;
+			res.length = result->length;
+			res.buffer = (char*)kvs_malloc(res.length);
+			memcpy(res.buffer, result->buffer, res.length);
+		}
+	}
+	break;
+	case eCmdDel:
+	{
+		ret = kvDel(&key);
+		if (ret == 0)
+		{
+			char* resMsg = "OK";
+			res.length = strlen(resMsg);
+			res.buffer = (char*)kvs_malloc(res.length);
+			memcpy(res.buffer, resMsg, res.length);
+		}
+	}
+	break;
+	case eCmdMod:
+	{
+		ret = kvMod(&key, &value);
+		if (ret == 0)
+		{
+			char* resMsg = "OK";
+			res.length = strlen(resMsg);
+			res.buffer = (char*)kvs_malloc(res.length);
+			memcpy(res.buffer, resMsg, res.length);
+		}
+	}
+	break;
+	case eCmdExist:
+	{
+		ret = kvExist(&key);
+		if (ret == 0) 
+		{
+			char* resMsg = "EXIST";
+			res.length = strlen(resMsg);
+			res.buffer = (char*)kvs_malloc(res.length);
+			memcpy(res.buffer, resMsg, res.length);
+		}
+	}
+	break;
+	case eCmdClose:
 	{
 		exitKVStore();
 	}
 	break;
-	case KVS_CMD_SET:
+	default:
 	{
-		int ret = kvSet(key, value);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
-		}
-		else if (ret == 0) {
-			length = sprintf(response, "OK\r\n");
-		}
-		else {
-			length = sprintf(response, "EXIST\r\n");
-		}
+		printf("INVALID COMMAND");
 	}
 	break;
-	case KVS_CMD_GET:
-	{
-		char* result = kvGet(key);
-		if (result == NULL) {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		else {
-			length = sprintf(response, "%s\r\n", result);
-		}
-	}
-	break;
-	case KVS_CMD_DEL:
-	{
-		ret = kvDel(key);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
-		}
-		else if (ret == 0) {
-			length = sprintf(response, "OK\r\n");
-		}
-		else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-	}
-	break;
-	case KVS_CMD_MOD:
-	{
-		ret = kvMod(key, value);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
-		}
-		else if (ret == 0) {
-			length = sprintf(response, "OK\r\n");
-		}
-		else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-	}
-	break;
-	case KVS_CMD_EXIST:
-	{
-		ret = kvExist(key);
-		if (ret == 0) {
-			length = sprintf(response, "EXIST\r\n");
-		}
-		else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-	}
-	break;
-	default:length = sprintf(response, "INVALID COMMAND\r\n");;
 	}
 
-	return length;
+	if (ret < 0)
+	{
+		return eOprError;
+	}
+	*reply = res;
+	return eNoError;
 }
-
-
-/*
- * msg: request message
- * length: length of request message
- * response: need to send
- * @return : length of response
- */
-
-CharP kvsEventCB(ProtocolCMD* cmd)
-{
-
-}
-
-int kvs_protocol(char* msg, int length, char* response) {  //
-	if (msg == NULL || length <= 0 || response == NULL) return -1;
-
-	//printf("recv %d : %s\n", length, msg);
-
-	char* tokens[KVS_MAX_TOKENS] = { 0 };
-
-	int count = kvs_split_token(msg, tokens);
-	if (count == -1) return -1;
-
-	//memcpy(response, msg, length);
-
-	return kvs_filter_protocol(tokens, count, response);
-}
+//
+//int kvs_protocol(char* msg, int length, char* response) {  //
+//	if (msg == NULL || length <= 0 || response == NULL) return -1;
+//
+//	//printf("recv %d : %s\n", length, msg);
+//
+//	char* tokens[KVS_MAX_TOKENS] = { 0 };
+//
+//	int count = kvs_split_token(msg, tokens);
+//	if (count == -1) return -1;
+//
+//	//memcpy(response, msg, length);
+//
+//	return kvs_filter_protocol(tokens, count, response);
+//}
 
 
 static int init_kvengine(void) {
@@ -487,7 +428,7 @@ static int init_kvengine(void) {
 	else if (_config.structure == eSkipList)
 	{
 		memset(&g_skipList, 0, sizeof(RBTree));
-		skipListCreate(&g_rbTree);
+		skipListCreate(&g_skipList);
 	}
 
 	if (_config.workMode == eModifi)
@@ -551,6 +492,7 @@ static void initConfig(char* configFile)
 	_config.grade = eMaster;
 	_config.kvdb = NULL;
 
+	return;
 	FILE* fileP = fopen(configFile, "r");
 	if (fileP == NULL)
 	{
@@ -605,7 +547,14 @@ static void initConfig(char* configFile)
 int main(int argc, char* argv[]) {
 	if (argc != 2) return -1;
 
-	creatMemPool(&kv_memPool, 1000);
+	void* handle = dlsym(RTLD_DEFAULT, "malloc_stats_print");
+	if (handle!=NULL) {
+		printf("SUCCESS: jemalloc is loaded!");;
+	}
+	else {
+		printf("FAILURE: Standard malloc is being used.");
+	}
+	//creatMemPool(&kv_memPool, 10000);
 	initConfig(argv[1]);
 
 	int port = _config.startPort;

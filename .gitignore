@@ -42,3 +42,5 @@ kvstore.sln
 KVQPSTool/bin/
 KVQPSTool/obj/
 obj/
+bin/
+KVQpsToolWin/KVQpsTool/x64/

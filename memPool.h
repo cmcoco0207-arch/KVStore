@@ -21,8 +21,9 @@ typedef struct MemPool
 	MemBlock* mem1024;
 	MemBlock* mem2048;
 	MemBlock* mem4096;//“≥¥Û–°
+	MemBlock* mem8192;
 
-	MemBlock* memBlocks[9];
+	MemBlock* memBlocks[10];
 }MemPool;
 
 void creatMemPool(MemPool* memPool, uint preassignCount);

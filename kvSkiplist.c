@@ -18,7 +18,7 @@ static int randomLevel() {
 static SKNode* createNode(int level, CharP* k, CharP* v) {
 	SKNode* n = (SKNode*)kvs_malloc(sizeof(SKNode) + level * sizeof(SKNode*));
 	if (!n) return NULL;
-
+	memset(n, 0, sizeof(SKNode) + level * sizeof(SKNode*));
 	if (k) {
 		copyChar(&n->key, k);
 	}
@@ -105,7 +105,7 @@ int skipListMod(SkipList* sl, CharP* key, CharP* value) {
 	}
 	curr = curr->forward[0];
 	if (curr && compare(&curr->key, key) == 0) {
-		char* new_v = (char*)realloc(curr->value.buffer, value->length);
+		char* new_v = (char*)kvs_malloc(value->length);
 		if (!new_v) return -1;
 		curr->value.buffer = new_v;
 		memcpy(curr->value.buffer, value->buffer, value->length);

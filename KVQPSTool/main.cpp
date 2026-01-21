@@ -6,15 +6,16 @@
 #include <vector>
 #include <semaphore.h>
 #include <mutex>
+#include <vector>
 #include <unistd.h>
 #include <string.h>
 #include <condition_variable>
 #include <sys/uio.h>
 #include "RandomStringGenerator.hpp"
-//extern "C"
-//{
-//#include"memPool.h"
-//}
+extern "C"
+{
+#include"protocol.h"
+}
 
 
 
@@ -35,7 +36,7 @@ std::mutex mutex;
 std::condition_variable cv;
 bool start = false;
 
-void doWork(int fd, int count)
+void doWork(int fd, int count, int groupCount)
 {
 	std::unique_lock<std::mutex> locker(mutex);
 	cv.wait(locker, [&]()
@@ -44,30 +45,74 @@ void doWork(int fd, int count)
 		});
 
 	char buffer[1024] = {};
-	iovec iodata[4] = {};
-	iodata[0] = { (void*)("SET "),4 };
 	for (size_t i = 0; i < count; i++)
 	{
 		uint pos = i % 9;
 		std::string key = (*strRandoms[pos])();
 		std::string value = (*strRandoms[pos])();
 
-		iodata[1] = { (void*)(key.c_str()),key.size() };
-		iodata[2] = { (void*)(" "),1 };
-		iodata[3] = { (void*)(value.c_str()),value.size() };
+		Protocol cmdPro = {};
+		cmdPro.cmdCount = 1;
 
-		size_t res = writev(fd, iodata, 4);
-		if (res <= 0)
+		ProtocolCMD cmd = {};
+		cmd.type = eCmdSet;
+		cmd.keyLen = key.size();
+		cmd.key = (char*)key.c_str();
+		cmd.valueLen = value.size();
+		cmd.vlaue = (char*)value.c_str();
+
+		cmdPro.pCmd = &cmd;
+		initProtocol(&cmdPro, 1);
+
+		char* cmdMsg = nullptr;
+		int cmdMsgLen = 0;
+		serializeProtocol(&cmdPro, &cmdMsg, &cmdMsgLen);
+
+		int sendPos = 0;
+		while (!(sendPos == cmdMsgLen))
 		{
-			std::cout << "writev error\n";
+			int res = send(fd, cmdMsg + sendPos, cmdMsgLen, 0);
+			if (res <= 0)
+			{
+				std::cout << "send error\n";
+				break;
+			}
+			sendPos += res;
 		}
-		recv(fd, buffer, 1024, 0);
-		if (strcmp("OK\r\n", buffer) != 0
-			&& strcmp("EXIST\r\n", buffer) != 0)
+		std::vector<char> recvBuffer;
+		while (true)
 		{
-			std::cout << "Fail:" << buffer << '\n';
+			memset(buffer, 0, 1024);
+			int res = recv(fd, buffer, 1024, 0);
+			if (res <= 0)
+			{
+				std::cout << "recv error\n";
+				break;
+			}
+
+			for (size_t i = 0; i < res; i++)
+			{
+				recvBuffer.push_back(buffer[i]);
+			}
 		}
-		memset(buffer, 0, 1024);
+		int recvLen = recvBuffer.size();
+		char* recvMsg = (char*)malloc(recvLen);
+		memset(recvMsg, 0, recvLen);
+		for (size_t i = 0; i < recvLen; i++)
+		{
+			recvMsg[i] = recvBuffer[i];
+		}
+		{
+			Protocol recvPro = {};
+			int used = 0;
+			analysisProtocol(recvMsg, recvLen, &recvPro, &used);
+			if (recvPro.cmdCount != 0)
+			{
+				ProtocolCMD* cmd = recvPro.pCmd;
+				cmd->type;
+			}
+		}
+
 	}
 
 }
@@ -94,10 +139,16 @@ int main(int argc, char** argv)
 	addr.sin_family = AF_INET;
 	inet_aton(ip, &addr.sin_addr);
 
+	struct timeval timeout;
+	timeout.tv_sec = 3;
+	timeout.tv_usec = 0;
+
 	std::vector<std::thread> workThreads;
-	for (size_t i = 0; i < range; i++)
+	for (size_t i = 0; i < 1; i++)
 	{
 		int fd = socket(AF_INET, SOCK_STREAM, 0);
+		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 		addr.sin_port = htons(port + i);
 		if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(sockaddr_in)) != 0)
 		{
@@ -105,7 +156,7 @@ int main(int argc, char** argv)
 			continue;
 		}
 
-		workThreads.emplace_back(std::thread(&doWork, fd, count / range));
+		workThreads.emplace_back(std::thread(&doWork, fd, 1/* count / range*/, 1));
 	}
 	mutex.lock();
 	start = true;

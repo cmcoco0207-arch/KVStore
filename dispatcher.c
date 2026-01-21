@@ -1,5 +1,6 @@
 #include "dispatcher.h"
 #include "RBMap.h"
+
 RBMap g_fdMsgCacheMap;
 
 EventInputCB g_cb = NULL;
@@ -27,7 +28,8 @@ int msgInputCB(int key, CharP* msg, char** response, int* replyLen)
 	char* dataBuffer = NULL;
 	if (cacheMsg->length == 0)
 	{
-		dataBuffer = msg->buffer;
+		dataBuffer = (char*)kvs_malloc(msg->length);
+		memcpy(dataBuffer, msg->buffer, msg->length);
 	}
 	else
 	{
@@ -52,30 +54,42 @@ int msgInputCB(int key, CharP* msg, char** response, int* replyLen)
 		cacheMsg->buffer = dataBuffer;
 		dataBuffer = NULL;
 	}
-	if (used != msg->length)//有未解析的数据
+	else if (used != msg->length)//有未解析的数据
 	{
-		size_t surplusLen = used - dataLen;
+		size_t surplusLen = dataLen - used;
 		char* newBuffer = (char*)kvs_malloc(surplusLen);
 		memcpy(newBuffer, dataBuffer + used, surplusLen);
 		cacheMsg->length = surplusLen;
 		cacheMsg->buffer = newBuffer;
 	}
-	kvs_free(dataBuffer);
+	if (dataBuffer != NULL)
+		kvs_free(dataBuffer);
 
 	//处理cmd
-
+	if (prot.cmdCount == 0)
+	{
+		return eFormatError;
+	}
 	ProtocolCMD* replyCmds = (ProtocolCMD*)kvs_malloc(sizeof(ProtocolCMD) * prot.cmdCount);
+	memset(replyCmds, 0, sizeof(ProtocolCMD) * prot.cmdCount);
 	for (int i = 0; i < prot.cmdCount; i++)
 	{
 		ProtocolCMD* cmd = prot.pCmd + i;
-		CharP resMsg = g_cb(cmd);
+		CharP resMsg = {};
+		int res = g_cb(cmd, &resMsg);
 
 		ProtocolCMD* reply = replyCmds + i;
-		reply->type = eCmdReply;
-
 		reply->keyLen = cmd->keyLen;
 		reply->key = (char*)kvs_malloc(reply->keyLen);
 		memcpy(reply->key, cmd->key, reply->keyLen);
+
+		if (res != 0)
+		{
+			reply->type = eCmdError;
+			continue;
+		}
+		else
+			reply->type = eCmdReply;
 
 		reply->valueLen = resMsg.length;
 		reply->vlaue = resMsg.buffer;
@@ -87,7 +101,7 @@ int msgInputCB(int key, CharP* msg, char** response, int* replyLen)
 
 	char* replyMsg = NULL;
 	int len = 0;
-	assert(serializeProtocol(&prot, &replyMsg, &len) == eNoError);
+	assert(serializeProtocol(&resPro, &replyMsg, &len) == eNoError);
 
 	*response = replyMsg;
 	*replyLen = len;
