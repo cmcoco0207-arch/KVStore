@@ -7,12 +7,12 @@ int _exitKV = 0;
 MemPool kv_memPool = {};
 
 void* kvs_malloc(size_t size) {
-	//return mallocFromMemPool(&kv_memPool, size);
+	return mallocFromMemPool(&kv_memPool, size);
 	return malloc(size);
 }
 
 void kvs_free(void* ptr) {
-	//return freeFromMemPool(&kv_memPool, ptr);
+	return freeFromMemPool(&kv_memPool, ptr);
 	return free(ptr);
 }
 

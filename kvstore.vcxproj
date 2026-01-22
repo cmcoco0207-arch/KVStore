@@ -89,6 +89,7 @@
   <ItemGroup>
     <ClCompile Include="base.c" />
     <ClCompile Include="dispatcher.c" />
+    <ClCompile Include="distributed.c" />
     <ClCompile Include="kvHash.c" />
     <ClCompile Include="kvRbTree.c" />
     <ClCompile Include="kvSkiplist.c" />
@@ -110,6 +111,7 @@
   <ItemGroup>
     <ClInclude Include="base.h" />
     <ClInclude Include="dispatcher.h" />
+    <ClInclude Include="distributed.h" />
     <ClInclude Include="kvHash.h" />
     <ClInclude Include="kvRbTree.h" />
     <ClInclude Include="kvSkiplist.h" />

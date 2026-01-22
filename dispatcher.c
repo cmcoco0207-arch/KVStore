@@ -101,11 +101,13 @@ int msgInputCB(int key, CharP* msg, char** response, int* replyLen)
 
 	char* replyMsg = NULL;
 	int len = 0;
-	assert(serializeProtocol(&resPro, &replyMsg, &len) == eNoError);
+	{
+		int res = serializeProtocol(&resPro, &replyMsg, &len);
+		assert(res == eNoError);
+	}
 
 	*response = replyMsg;
 	*replyLen = len;
-
 	for (int i = 0; i < prot.cmdCount; i++)
 	{
 		ProtocolCMD* cmd = prot.pCmd + i;

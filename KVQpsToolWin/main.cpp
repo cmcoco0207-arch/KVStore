@@ -43,7 +43,7 @@ void doWork(SOCKET fd, int count, int groupCount)
 		});
 
 	std::mt19937 rng(987789);
-	std::uniform_int_distribution<int> dist(0, 3);
+	std::uniform_int_distribution<int> dist(0, 8);
 
 	size_t size = count / groupCount;
 
@@ -86,10 +86,14 @@ void doWork(SOCKET fd, int count, int groupCount)
 		while (!(sendPos == cmdMsgLen))
 		{
 			int res = send(fd, cmdMsg + sendPos, cmdMsgLen, 0);
-			if (res <= 0)
+			if (res < 0)
 			{
-				std::cout << "send error\n";
-				break;
+				int err = WSAGetLastError();
+				if (err != WSAEWOULDBLOCK)
+				{
+					exit(-12);
+				}
+				continue;
 			}
 			sendPos += res;
 		}
@@ -107,41 +111,51 @@ void doWork(SOCKET fd, int count, int groupCount)
 		{
 			memset(buffer, 0, 2048);
 			int res = recv(fd, buffer, 2048, 0);
-			if (res <= 0)
+			if (res < 0)
 			{
-				break;
-			}
-
-			for (size_t i = 0; i < res; i++)
-			{
-				recvBuffer.push_back(buffer[i]);
-			}
-
-			Protocol recvPro = {};
-			int used = 0;
-			if (analysisProtocol(recvBuffer.data(), recvBuffer.size(), &recvPro, &used) == 0)
-			{
-				if (recvPro.cmdCount != groupCount)
+				int err = WSAGetLastError();
+				if (err != WSAEWOULDBLOCK)
 				{
-					std::cout << "fail\n";
-					continue;
+					exit(-11);
 				}
-				for (size_t x = 0; x < recvPro.cmdCount; x++)
+			}
+			if (res > 0)
+			{
+				for (size_t i = 0; i < res; i++)
 				{
-					ProtocolCMD* cmd = recvPro.pCmd + x;
-					if (cmd->type != CMDType::eCmdReply)
+					recvBuffer.push_back(buffer[i]);
+				}
+
+				Protocol recvPro = {};
+				int used = 0;
+				if (analysisProtocol(recvBuffer.data(), recvBuffer.size(), &recvPro, &used) == 0)
+				{
+					if (recvPro.cmdCount != groupCount)
 					{
-						std::cout << "Types of errors:" << cmd->type << '\n';
+						std::cout << "fail\n";
 						continue;
 					}
-					je_free(cmd->key);
-					je_free(cmd->vlaue);
-					je_free(cmd);
+					for (size_t x = 0; x < recvPro.cmdCount; x++)
+					{
+						ProtocolCMD* cmd = recvPro.pCmd + x;
+						if (cmd->type != CMDType::eCmdReply)
+						{
+							std::cout << "Types of errors:" << cmd->type << '\n';
+							continue;
+						}
+						je_free(cmd->key);
+						je_free(cmd->vlaue);
+						je_free(cmd);
+					}
+					break;
 				}
 			}
+
+			
 		}
 
-		if (i % 10000 == 0)
+		if (i != 0
+			&& i % 10000 == 0)
 			std::cout << "current count:" << i << '\n';
 	}
 
@@ -174,21 +188,19 @@ int main(int argc, char** argv)
 
 	int timeoutMs = 1;
 
-	range = 1;//目前服务端单线程所以使用单线程测QPS
 	std::vector<std::thread> workThreads;
 	for (size_t i = 0; i < range; i++)
 	{
 		SOCKET fd = socket(AF_INET, SOCK_STREAM, 0);
-		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
-		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
 		addr.sin_port = htons(port + i);
 		if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(sockaddr_in)) != 0)
 		{
 			count--;
 			continue;
 		}
-
-		workThreads.emplace_back(std::thread(&doWork, fd, count, 1));
+		u_long mode = 1;
+		int iResult = ioctlsocket(fd, FIONBIO, &mode);
+		workThreads.emplace_back(std::thread(&doWork, fd, count / range, 1));
 	}
 	if (count == 0)
 	{
@@ -218,6 +230,6 @@ int main(int argc, char** argv)
 	}
 	std::cout << "Total number of requests:" << count << '\n';
 	std::cout << "Duration:" << msTimes << "ms\n";
-	std::cout << "QPS:" << count / (msTimes / 1000) << "\n";
+	std::cout << "QPS:" << count / ((double)msTimes / 1000) << "\n";
 	return 0;
 }

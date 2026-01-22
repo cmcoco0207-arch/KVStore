@@ -11,9 +11,6 @@
     <ClCompile Include="kvHash.c">
       <Filter>DataEngine</Filter>
     </ClCompile>
-    <ClCompile Include="kvSkiplist.c">
-      <Filter>DataEngine</Filter>
-    </ClCompile>
     <ClCompile Include="protocol.c">
       <Filter>Protocol</Filter>
     </ClCompile>
@@ -35,6 +32,10 @@
     <ClCompile Include="serialize.c">
       <Filter>Base</Filter>
     </ClCompile>
+    <ClCompile Include="kvSkiplist.c">
+      <Filter>Network</Filter>
+    </ClCompile>
+    <ClCompile Include="distributed.c" />
   </ItemGroup>
   <ItemGroup>
     <None Include="kvstore.excalidraw" />
@@ -81,6 +82,7 @@
     <ClInclude Include="serialize.h">
       <Filter>Base</Filter>
     </ClInclude>
+    <ClInclude Include="distributed.h" />
   </ItemGroup>
   <ItemGroup>
     <Filter Include="DataEngine">

@@ -10,6 +10,7 @@
 #include "kvSkiplist.h"
 #include"RBMap.h"
 #include "dispatcher.h"
+#include "distributed.h"
 
 #if ENABLE_ARRAY
 extern kvs_array_t global_array;
@@ -487,7 +488,7 @@ static void initConfig(char* configFile)
 	_config.startPort = 8000;
 	_config.portCount = 100;
 	_config.netMode = eRector;
-	_config.structure = eRbtree;
+	_config.structure = eSkipList;
 	_config.workMode = eAllData;
 	_config.grade = eMaster;
 	_config.kvdb = NULL;
@@ -549,12 +550,12 @@ int main(int argc, char* argv[]) {
 
 	void* handle = dlsym(RTLD_DEFAULT, "malloc_stats_print");
 	if (handle!=NULL) {
-		printf("SUCCESS: jemalloc is loaded!");;
+		printf("SUCCESS: jemalloc is loaded!\n");;
 	}
 	else {
-		printf("FAILURE: Standard malloc is being used.");
+		printf("FAILURE: Standard malloc is being used.\n");
 	}
-	//creatMemPool(&kv_memPool, 10000);
+	creatMemPool(&kv_memPool, 10000);
 	initConfig(argv[1]);
 
 	int port = _config.startPort;

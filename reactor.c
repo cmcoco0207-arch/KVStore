@@ -43,6 +43,7 @@ int kvs_request(struct conn *c) {
 	int res = kvs_handler(c->fd, &msg, &response, &responseLen);
 	if (res != eNoError)
 	{
+
 		return -1;
 	}
 
@@ -157,7 +158,6 @@ int recv_cb(int fd) {
 	int count = recv(fd, conn_list[fd].rbuffer, BUFFER_LENGTH, 0);
 	if (count == 0) { // disconnect
 		close(fd);
-
 		epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL); // unfinished
 
 		/*return 0;*/
@@ -194,7 +194,6 @@ int recv_cb(int fd) {
 	int res = kvs_request(&conn_list[fd]);
 
 #endif
-
 	if(res == eNoError)
 		set_event(fd, EPOLLOUT, 0);
 
@@ -204,38 +203,7 @@ int recv_cb(int fd) {
 
 int send_cb(int fd) {
 
-#if ENABLE_HTTP
-
-	http_response(&conn_list[fd]);
-
-#elif ENABLE_WEBSOCKET
-
-	ws_response(&conn_list[fd]);
-
-#elif ENABLE_KVSTORE
-
-	kvs_response(&conn_list[fd]);
-
-#endif
-
 	int count = 0;
-
-#if 0
-	if (conn_list[fd].status == 1) {
-		//printf("SEND: %s\n", conn_list[fd].wbuffer);
-		count = send(fd, conn_list[fd].wbuffer, conn_list[fd].wlength, 0);
-		set_event(fd, EPOLLOUT, 0);
-	} else if (conn_list[fd].status == 2) {
-		set_event(fd, EPOLLOUT, 0);
-	} else if (conn_list[fd].status == 0) {
-
-		if (conn_list[fd].wlength != 0) {
-			count = send(fd, conn_list[fd].wbuffer, conn_list[fd].wlength, 0);
-		}
-		
-		set_event(fd, EPOLLIN, 0);
-	}
-#else
 
 	if (conn_list[fd].wlength != 0) {
 		count = send(fd, conn_list[fd].wbuffer, conn_list[fd].wlength, MSG_NOSIGNAL);
@@ -256,8 +224,6 @@ int send_cb(int fd) {
 	
 	set_event(fd, EPOLLIN, 0);
 
-#endif
-	//set_event(fd, EPOLLOUT, 0);
 
 	return count;
 }
@@ -267,6 +233,8 @@ int send_cb(int fd) {
 int r_init_server(unsigned short port) {
 
 	int sockfd = socket(AF_INET, SOCK_STREAM, 0);
+	int opt = 1;
+	setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
 	struct sockaddr_in servaddr;
 	servaddr.sin_family = AF_INET;
@@ -315,7 +283,6 @@ int reactor_start(unsigned short port, msg_handler handler) {
 		for (i = 0;i < nready;i ++) {
 
 			int connfd = events[i].data.fd;
-
 #if 0
 			if (events[i].events & EPOLLIN) {
 				conn_list[connfd].r_action.recv_callback(connfd);
