@@ -7,11 +7,11 @@ void creatMemBlock(MemBlock* memBlock)
 {
 	memBlock->nextBlock = NULL;
 	memBlock->blcokP = malloc(memBlock->count * memBlock->singleSie);
+	assert(memBlock->blcokP != NULL);
 
 	memset(memBlock->blcokP, 0, memBlock->count * memBlock->singleSie);
 	memBlock->freeMemHead = memBlock->blcokP;
 
-	assert(memBlock->blcokP != NULL);
 	char* currentPos = memBlock->blcokP;
 	for (uint i = 0; i < memBlock->count - 1; i++)
 	{
@@ -126,7 +126,7 @@ void* mallocFromMemPool(MemPool* memPool, uint size)
 		return malloc(size);
 	}
 	MemBlock* memBlock = NULL;
-	for (uint i = 0; i < 9; i++)
+	for (uint i = 0; i < 10; i++)
 	{
 		memBlock = memPool->memBlocks[i];
 		assert(memBlock != NULL);
@@ -149,6 +149,7 @@ void* mallocFromMemPool(MemPool* memPool, uint size)
 	{
 		memBlock = (MemBlock*)malloc(sizeof(MemBlock));
 		memBlock->count = tail->count;
+		memBlock->singleSie = tail->singleSie;
 		creatMemBlock(memBlock);
 		tail->nextBlock = memBlock;
 	}
@@ -177,7 +178,7 @@ void freeFromMemPool(MemPool* memPool, void* p)
 		{
 			void* endP = (char*)memBlock->blcokP + memBlock->count * memBlock->singleSie;
 			if (p >= memBlock->blcokP
-				&& p <= endP)
+				&& p < endP)
 			{
 				vaild = 1;
 				break;
@@ -194,7 +195,7 @@ void freeFromMemPool(MemPool* memPool, void* p)
 		free(p);
 		return;
 	}
-	memset(p, 0, sizeof(memBlock->singleSie));
+	memset(p, 0, memBlock->singleSie);
 	*(void**)p = memBlock->freeMemHead;
 	memBlock->freeMemHead = p;
 }

@@ -8,7 +8,7 @@
 #include <ws2tcpip.h>
 #include<map>
 #include<set>
-
+#include <jemalloc/jemalloc.h>
 #include "RandomStringGenerator.hpp"
 extern "C"
 {
@@ -67,11 +67,11 @@ void doWork(SOCKET fd, int count, int groupCount)
 
 			cmd->type = eCmdSet;
 			cmd->keyLen = key.size();
-			cmd->key = (char*)malloc(cmd->keyLen);
+			cmd->key = (char*)je_malloc(cmd->keyLen);
 			memcpy(cmd->key, key.c_str(), cmd->keyLen);
 
 			cmd->valueLen = value.size();
-			cmd->vlaue = (char*)malloc(cmd->valueLen);
+			cmd->vlaue = (char*)je_malloc(cmd->valueLen);
 			memcpy(cmd->vlaue, value.c_str(), cmd->valueLen);
 
 		}
@@ -93,13 +93,13 @@ void doWork(SOCKET fd, int count, int groupCount)
 			}
 			sendPos += res;
 		}
-		free(cmdMsg);
+		je_free(cmdMsg);
 		cmdMsg = NULL;
 		for (size_t j = 0; j < groupCount; j++)
 		{
 			ProtocolCMD* cmd = &groupCmds[j];
-			free(cmd->key);
-			free(cmd->vlaue);
+			je_free(cmd->key);
+			je_free(cmd->vlaue);
 		}
 
 		std::vector<char> recvBuffer;
@@ -134,9 +134,9 @@ void doWork(SOCKET fd, int count, int groupCount)
 						std::cout << "Types of errors:" << cmd->type << '\n';
 						continue;
 					}
-					free(cmd->key);
-					free(cmd->vlaue);
-					free(cmd);
+					je_free(cmd->key);
+					je_free(cmd->vlaue);
+					je_free(cmd);
 				}
 			}
 		}

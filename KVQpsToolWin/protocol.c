@@ -3,6 +3,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <jemalloc/jemalloc.h>
 
 int g_header = 0xaabbeeff;
 short g_versions = 1;
@@ -49,7 +50,7 @@ int analysisProtocol(char* msg, int msgLen, Protocol* protocol, int* usedLen)
 	protocol->cmdCount = count;
 	protocol->cmdBinaryLen = cmdLen;
 
-	ProtocolCMD* cmds = (ProtocolCMD*)malloc(sizeof(ProtocolCMD) * count);
+	ProtocolCMD* cmds = (ProtocolCMD*)je_malloc(sizeof(ProtocolCMD) * count);
 	for (int i = 0; i < count; i++)
 	{
 		ProtocolCMD* cmd = cmds + i;
@@ -59,14 +60,14 @@ int analysisProtocol(char* msg, int msgLen, Protocol* protocol, int* usedLen)
 		cmd->keyLen = *(int*)msg;
 		msg += sizeof(int);
 
-		cmd->key = (char*)malloc(cmd->keyLen);
+		cmd->key = (char*)je_malloc(cmd->keyLen);
 		memcpy(cmd->key, msg, cmd->keyLen);
 		msg += cmd->keyLen;
 
 		cmd->valueLen = *(int*)msg;
 		msg += sizeof(int);
 
-		cmd->vlaue = (char*)malloc(cmd->valueLen);
+		cmd->vlaue = (char*)je_malloc(cmd->valueLen);
 		memcpy(cmd->vlaue, msg, cmd->valueLen);
 		msg += cmd->valueLen;
 	}
@@ -84,7 +85,7 @@ int serializeProtocol(Protocol* protocol, char** msg, int* msgLen)
 	}
 
 	*msgLen = g_protocolDescribeLen + protocol->cmdBinaryLen;
-	char* binyMsg = (char*)malloc(*msgLen);
+	char* binyMsg = (char*)je_malloc(*msgLen);
 	if (binyMsg == NULL)
 	{
 		return eFormatError;
