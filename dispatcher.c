@@ -92,7 +92,7 @@ int msgInputCB(int key, CharP* msg, char** response, int* replyLen)
 			reply->type = eCmdReply;
 
 		reply->valueLen = resMsg.length;
-		reply->vlaue = resMsg.buffer;
+		reply->value = resMsg.buffer;
 	}
 
 	Protocol resPro = {};
@@ -112,7 +112,7 @@ int msgInputCB(int key, CharP* msg, char** response, int* replyLen)
 	{
 		ProtocolCMD* cmd = prot.pCmd + i;
 		kvs_free(cmd->key);
-		kvs_free(cmd->vlaue);
+		kvs_free(cmd->value);
 	}
 	kvs_free(replyCmds);
 	return eNoError;

@@ -308,7 +308,7 @@ int kvsEventCB(ProtocolCMD* cmd, CharP* reply)
 	CharP res = {};
 
 	CharP key = { .buffer = cmd->key,.length = cmd->keyLen };
-	CharP value = { .buffer = cmd->vlaue,.length = cmd->valueLen };
+	CharP value = { .buffer = cmd->value,.length = cmd->valueLen };
 
 	int ret = -1;
 	switch (cmd->type)

@@ -24,7 +24,7 @@ typedef struct ProtocolCMD
 	int keyLen;
 	char* key;
 	int valueLen;
-	char* vlaue;
+	char* value;
 }ProtocolCMD;
 typedef struct Protocol
 {

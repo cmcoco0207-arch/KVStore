@@ -65,8 +65,8 @@ int analysisProtocol(char* msg, int msgLen, Protocol* protocol, int* usedLen)
 		cmd->valueLen = *(int*)msg;
 		msg += sizeof(int);
 
-		cmd->vlaue = (char*)kvs_malloc(cmd->valueLen);
-		memcpy(cmd->vlaue, msg, cmd->valueLen);
+		cmd->value = (char*)kvs_malloc(cmd->valueLen);
+		memcpy(cmd->value, msg, cmd->valueLen);
 		msg += cmd->valueLen;
 	}
 	protocol->pCmd = cmds;
@@ -114,7 +114,7 @@ int serializeProtocol(Protocol* protocol, char** msg, int* msgLen)
 		*(int*)binyMsg = cmd->valueLen;
 		binyMsg += sizeof(int);
 
-		memcpy(binyMsg, cmd->vlaue, cmd->valueLen);
+		memcpy(binyMsg, cmd->value, cmd->valueLen);
 		binyMsg += cmd->valueLen;
 	}
 

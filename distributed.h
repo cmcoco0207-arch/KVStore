@@ -15,18 +15,17 @@ typedef struct CMDNode {
 
 typedef struct
 {
+	//ÉÚ±ø²»´æÊý¾Ý
 	CMDSKNode* header;
 	CMDSKNode* tail;
 } CMDNodeQueue;
+
 
 typedef struct SyncTool
 {
 	Distributed mode;
 
-	int ip;
-	short port;
-
-	int fd;
+	int fd;//server fd or client fd
 	int clFd[1024];
 
 	pthread_mutex_t mutex;
@@ -37,8 +36,9 @@ typedef struct SyncTool
 
 
 void createMasterSyncTool(SyncTool* tool, short port);
-//void createSlaverSyncTool(SyncTool* tool, int ip, short port);
+void createSlaverSyncTool(SyncTool* tool, int ip, short port);
 
 void startSyncTool(SyncTool* tool);
 void closeSyncTool(SyncTool* tool);
 void pushCMD(SyncTool* tool, ProtocolCMD* cmd);
+void popCMD(SyncTool* tool, ProtocolCMD** cmd);
