@@ -1,7 +1,7 @@
 #pragma onec
+#include <pthread.h>
 #include "base.h"
 #include "protocol.h"
-#include <pthread.h>
 
 
 #define SL_MAX_LEVEL 16
@@ -40,5 +40,5 @@ void createSlaverSyncTool(SyncTool* tool, int ip, short port);
 
 void startSyncTool(SyncTool* tool);
 void closeSyncTool(SyncTool* tool);
-void pushCMD(SyncTool* tool, ProtocolCMD* cmd);
-void popCMD(SyncTool* tool, ProtocolCMD** cmd);
+int pushCMD(SyncTool* tool, ProtocolCMD* cmd);
+int popCMD(SyncTool* tool, ProtocolCMD* cmd);

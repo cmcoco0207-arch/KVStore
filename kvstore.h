@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <stddef.h>
+#include <arpa/inet.h>
 #include "base.h"
 
 #define NETWORK_REACTOR 	0

@@ -48,7 +48,7 @@ int analysisProtocol(char* msg, int msgLen, Protocol* protocol, int* usedLen)
 	protocol->cmdCount = count;
 	protocol->cmdBinaryLen = cmdLen;
 
-	ProtocolCMD* cmds = (ProtocolCMD*)kvs_malloc(sizeof(ProtocolCMD) * count);
+	ProtocolCMD* cmds = (ProtocolCMD*)malloc(sizeof(ProtocolCMD) * count);
 	for (int i = 0; i < count; i++)
 	{
 		ProtocolCMD* cmd = cmds + i;
@@ -58,14 +58,14 @@ int analysisProtocol(char* msg, int msgLen, Protocol* protocol, int* usedLen)
 		cmd->keyLen = *(int*)msg;
 		msg += sizeof(int);
 
-		cmd->key = (char*)kvs_malloc(cmd->keyLen);
+		cmd->key = (char*)malloc(cmd->keyLen);
 		memcpy(cmd->key, msg, cmd->keyLen);
 		msg += cmd->keyLen;
 
 		cmd->valueLen = *(int*)msg;
 		msg += sizeof(int);
 
-		cmd->value = (char*)kvs_malloc(cmd->valueLen);
+		cmd->value = (char*)malloc(cmd->valueLen);
 		memcpy(cmd->value, msg, cmd->valueLen);
 		msg += cmd->valueLen;
 	}
@@ -83,7 +83,7 @@ int serializeProtocol(Protocol* protocol, char** msg, int* msgLen)
 	}
 
 	*msgLen = g_protocolDescribeLen + protocol->cmdBinaryLen;
-	char* binyMsg = (char*)kvs_malloc(*msgLen);
+	char* binyMsg = (char*)malloc(*msgLen);
 	*msg = binyMsg;
 
 	*(int*)binyMsg = g_header;

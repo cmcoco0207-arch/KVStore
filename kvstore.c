@@ -15,7 +15,7 @@
 #if ENABLE_ARRAY
 extern kvs_array_t global_array;
 #endif
-
+SyncTool g_sync;
 
 RBTree g_rbTree;
 HashTable g_hash;
@@ -297,19 +297,12 @@ static int kvExist(CharP* key)
 	return -1;
 }
 
-int kvsEventCB(ProtocolCMD* cmd, CharP* reply)
+int doCMD(ProtocolCMD* cmd, CharP* reply)
 {
-	if (cmd == NULL
-		|| reply == NULL)
-	{
-		return eOprError;
-	}
-
 	CharP res = {};
 
 	CharP key = { .buffer = cmd->key,.length = cmd->keyLen };
 	CharP value = { .buffer = cmd->value,.length = cmd->valueLen };
-
 	int ret = -1;
 	switch (cmd->type)
 	{
@@ -364,7 +357,7 @@ int kvsEventCB(ProtocolCMD* cmd, CharP* reply)
 	case eCmdExist:
 	{
 		ret = kvExist(&key);
-		if (ret == 0) 
+		if (ret == 0)
 		{
 			char* resMsg = "EXIST";
 			res.length = strlen(resMsg);
@@ -391,6 +384,35 @@ int kvsEventCB(ProtocolCMD* cmd, CharP* reply)
 	}
 	*reply = res;
 	return eNoError;
+}
+
+static int kvsEventCB(ProtocolCMD* cmd, CharP* reply)
+{
+	if (cmd == NULL
+		|| reply == NULL)
+	{
+		return eOprError;
+	}
+
+	if (_config.grade == eMaster)//主机模式下需要将写操作同步给从机
+	{
+		pushCMD(&g_sync, cmd);
+	}
+	else if (_config.grade == eSlaver)//从机模式下，每当触发事件后要从主机中同步已发生的写操作
+	{
+		ProtocolCMD syncCMD = {};
+		while (1)
+		{
+			if (popCMD(&g_sync, &syncCMD) != 0)
+				break;
+			CharP* res = NULL;
+			doCMD(&syncCMD, res);
+			destroyChar(res);
+			memset(&syncCMD, 0, sizeof(ProtocolCMD));
+		}
+	}
+
+	return doCMD(cmd, reply);
 }
 //
 //int kvs_protocol(char* msg, int length, char* response) {  //
@@ -451,6 +473,17 @@ static int init_kvengine(void) {
 		freeBufferInfor(&bufferInfor);
 	}
 
+	memset(&g_sync, 0, sizeof(SyncTool));
+	if (_config.grade == eMaster)
+	{
+		createMasterSyncTool(&g_sync, _config.mainPort);
+	}
+	else if (_config.grade == eSlaver)
+	{
+		createSlaverSyncTool(&g_sync, _config.mainIP, _config.mainPort);
+	}
+
+	startSyncTool(&g_sync);
 
 	return 0;
 }
@@ -481,6 +514,8 @@ static void dest_kvengine(void) {
 		free(_config.kvdb);
 		_config.kvdb = NULL;
 	}
+
+	closeSyncTool(&g_sync);
 }
 
 static void initConfig(char* configFile)
@@ -488,12 +523,13 @@ static void initConfig(char* configFile)
 	_config.startPort = 8000;
 	_config.portCount = 100;
 	_config.netMode = eRector;
-	_config.structure = eSkipList;
+	_config.structure = eRbtree;
 	_config.workMode = eAllData;
 	_config.grade = eMaster;
 	_config.kvdb = NULL;
+	_config.mainIP = 0;
+	_config.mainPort = 0;
 
-	return;
 	FILE* fileP = fopen(configFile, "r");
 	if (fileP == NULL)
 	{
@@ -541,6 +577,14 @@ static void initConfig(char* configFile)
 			_config.kvdb = (char*)malloc(strlen(value));
 			memcpy(_config.kvdb, value, strlen(value));
 		}
+		else if (strcmp(key, "mainIP") == 0)
+		{
+			inet_pton(AF_INET, value, &_config.mainIP);
+		}
+		else if (strcmp(key, "mainPort") == 0)
+		{
+			_config.mainPort = htons((short)val);
+		}
 	}
 	fclose(fileP);
 }
@@ -549,7 +593,7 @@ int main(int argc, char* argv[]) {
 	if (argc != 2) return -1;
 
 	void* handle = dlsym(RTLD_DEFAULT, "malloc_stats_print");
-	if (handle!=NULL) {
+	if (handle != NULL) {
 		printf("SUCCESS: jemalloc is loaded!\n");;
 	}
 	else {

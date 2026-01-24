@@ -1,10 +1,18 @@
 #include "distributed.h"
-#include "memPool.h"
 
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <fcntl.h>
 #include <errno.h>
+
+//static void* _malloc(MemPool* pool, size_t size)
+//{
+//	return mallocFromMemPool(pool, size);
+//}
+//static void _free(MemPool* pool, void* p)
+//{
+//	freeFromMemPool(pool, p);
+//}
 static void setNoBlock(int fd)
 {
 	int flags = fcntl(fd, F_GETFL, 0);
@@ -16,14 +24,34 @@ static void freeNode(CMDSKNode* node)
 		return;
 
 	if (node->cmd.key != NULL)
-		kvs_free(node->cmd.key);
+		free(node->cmd.key);
 
 	if (node->cmd.value != NULL)
-		kvs_free(node->cmd.value);
+		free(node->cmd.value);
 
-	kvs_free(node);
+	free(node);
 }
+static void queuePush(CMDNodeQueue* queue, CMDSKNode* node)
+{
+	if (queue == NULL)
+		return;
 
+	if (queue->tail->next != NULL)
+		queue->tail->next->next = node;
+	queue->tail->next = node;
+	if (queue->header->next == NULL)
+		queue->header->next = node;
+}
+static CMDSKNode* queuePop(CMDNodeQueue* queue)
+{
+	if (queue == NULL)
+		return NULL;
+
+	CMDSKNode* node = queue->header->next;
+	if (node != NULL)
+		queue->header->next = node->next;
+	return node;
+}
 
 static void* doRunMaster(void* arg)
 {
@@ -34,11 +62,7 @@ static void* doRunMaster(void* arg)
 		CMDSKNode* node = NULL;
 		pthread_mutex_lock(&tool->mutex);
 		flage = tool->flage;
-		if (tool->cmdQueue.header->next != NULL)
-		{
-			node = tool->cmdQueue.header->next;
-			tool->cmdQueue.header->next = node->next;
-		}
+		node = queuePop(&tool->cmdQueue);
 		pthread_mutex_unlock(&tool->mutex);
 
 		int clFd = accept(tool->fd, NULL, NULL);
@@ -101,7 +125,7 @@ static void* doRunSlaver(void* arg)
 		flage = tool->flage;
 		pthread_mutex_unlock(&tool->mutex);
 
-		memeset(buffer, 0, 2048);
+		memset(buffer, 0, 2048);
 		char* msg = NULL;
 		int msgLen = 0;
 		while (1)
@@ -109,7 +133,7 @@ static void* doRunSlaver(void* arg)
 			int res = recv(tool->fd, buffer, 2048, 0);
 			if (res < 0)
 			{
-				if (errno == EAGAIN 
+				if (errno == EAGAIN
 					|| errno == EWOULDBLOCK)
 				{
 					continue;
@@ -123,11 +147,11 @@ static void* doRunSlaver(void* arg)
 				break;
 			}
 
-			char* temp = (char*)kvs_malloc(res + msgLen);
+			char* temp = (char*)malloc(res + msgLen);
 			if (msg != NULL)
 			{
 				memcpy(temp, msg, msgLen);
-				kvs_free(temp);
+				free(temp);
 
 				memcpy(temp + msgLen, buffer, res);
 				msgLen = res + msgLen;
@@ -141,22 +165,18 @@ static void* doRunSlaver(void* arg)
 
 			int used = 0;
 			Protocol prot = {};
-			int res = analysisProtocol(msg, msgLen, &prot, &used);
+			res = analysisProtocol(msg, msgLen, &prot, &used);
 			if (res == eFormatError)
 			{
 				for (int i = 0; i < prot.cmdCount; i++)
 				{
-					CMDSKNode* newNode = (CMDSKNode*)kvs_malloc(sizeof(CMDSKNode));
+					CMDSKNode* newNode = (CMDSKNode*)malloc(sizeof(CMDSKNode));
 					memset(newNode, 0, sizeof(CMDSKNode));
 
 					pthread_mutex_lock(&tool->mutex);
-					if (tool->cmdQueue.header->next != NULL)
-						newNode->next = tool->cmdQueue.header->next;
-
-					tool->cmdQueue.header->next = newNode;
+					queuePush(&tool->cmdQueue, newNode);
 					pthread_mutex_unlock(&tool->mutex);
 				}
-
 				break;
 			}
 		}
@@ -167,6 +187,9 @@ static void* doRunSlaver(void* arg)
 
 void createMasterSyncTool(SyncTool* tool, short port)
 {
+	if (tool == NULL)
+		return;
+
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	tool->fd = fd;
 
@@ -182,10 +205,8 @@ void createMasterSyncTool(SyncTool* tool, short port)
 	int res = bind(fd, (struct sockaddr*)&servaddr, sizeof(struct sockaddr));
 	res = listen(fd, 10);
 
-	tool->cmdQueue.header = (CMDSKNode*)kvs_malloc(sizeof(CMDSKNode));
-	memset(&tool->cmdQueue.header, 0, sizeof(CMDSKNode));
-	tool->cmdQueue.tail = (CMDSKNode*)kvs_malloc(sizeof(CMDSKNode));
-	memset(&tool->cmdQueue.tail, 0, sizeof(CMDSKNode));
+	tool->cmdQueue.header = (CMDSKNode*)malloc(sizeof(CMDSKNode));
+	tool->cmdQueue.tail = (CMDSKNode*)malloc(sizeof(CMDSKNode));
 
 	memset(&tool->clFd, -1, 1024);
 
@@ -197,10 +218,8 @@ void createSlaverSyncTool(SyncTool* tool, int ip, short port)
 	if (tool == NULL)
 		return;
 
-	tool->cmdQueue.header = (CMDSKNode*)kvs_malloc(sizeof(CMDSKNode));
-	memset(&tool->cmdQueue.header, 0, sizeof(CMDSKNode));
-	tool->cmdQueue.tail = (CMDSKNode*)kvs_malloc(sizeof(CMDSKNode));
-	memset(&tool->cmdQueue.tail, 0, sizeof(CMDSKNode));
+	tool->cmdQueue.header = (CMDSKNode*)malloc(sizeof(CMDSKNode));
+	tool->cmdQueue.tail = (CMDSKNode*)malloc(sizeof(CMDSKNode));
 
 	pthread_mutex_init(&tool->mutex, NULL);
 
@@ -275,52 +294,56 @@ void closeSyncTool(SyncTool* tool)
 
 }
 
-void pushCMD(SyncTool* tool, ProtocolCMD* cmd)
+int pushCMD(SyncTool* tool, ProtocolCMD* cmd)
 {
 	if (tool->mode == eSlaver)
 	{
-		return;
+		return -1;
 	}
 	if (tool == NULL
 		|| cmd == NULL)
 	{
-		return;
+		return -1;
 	}
-	CMDSKNode* newNode = (CMDSKNode*)kvs_malloc(sizeof(CMDSKNode));
+	CMDSKNode* newNode = (CMDSKNode*)malloc(sizeof(CMDSKNode));
 	memset(newNode, 0, sizeof(CMDSKNode));
 	newNode->cmd.type = cmd->type;
 	newNode->cmd.keyLen = cmd->keyLen;
 	newNode->cmd.valueLen = cmd->valueLen;
-	newNode->cmd.key = (char*)kvs_malloc(sizeof(cmd->keyLen));
+
+	newNode->cmd.key = (char*)malloc(sizeof(cmd->keyLen));
 	memcpy(newNode->cmd.key, cmd->key, cmd->keyLen);
-	newNode->cmd.value = (char*)kvs_malloc(sizeof(cmd->valueLen));
+	newNode->cmd.value = (char*)malloc(sizeof(cmd->valueLen));
 	memcpy(newNode->cmd.value, cmd->value, cmd->valueLen);
 
 	pthread_mutex_lock(&tool->mutex);
-	tool->cmdQueue.tail->next = newNode;
+	queuePush(&tool->cmdQueue, newNode);
 	pthread_mutex_unlock(&tool->mutex);
+
+	return 0;
 }
 
-void popCMD(SyncTool* tool, ProtocolCMD** cmd)
+int popCMD(SyncTool* tool, ProtocolCMD* cmd)
 {
 	if (tool->mode == eMaster)
 	{
-		return;
+		return -1;
 	}
 
 	if (tool == NULL)
 	{
-		return;
+		return -1;
 	}
-	CMDSKNode* newNode = NULL;
 	pthread_mutex_lock(&tool->mutex);
-	newNode = tool->cmdQueue.header->next;
+	CMDSKNode* newNode = queuePop(&tool->cmdQueue);
+	pthread_mutex_unlock(&tool->mutex);
 	if (newNode == NULL)
 	{
-		pthread_mutex_unlock(&tool->mutex);
-		return;
+		return -1;
 	}
-	tool->cmdQueue.header->next = newNode->next;
-	pthread_mutex_unlock(&tool->mutex);
+	*cmd = newNode->cmd;
 
+	//cmd中的堆要在外部释放
+	free(newNode);
+	return 0;
 }

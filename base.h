@@ -47,6 +47,8 @@ typedef struct Configuration //配置信息
 	WorkMode workMode;
 	Distributed grade;
 	char* kvdb;
+	int mainIP;
+	int mainPort;//主从模式下都表示主机监听端口
 }Configuration;
 
 typedef struct CharP
