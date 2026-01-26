@@ -52,22 +52,30 @@ int analysisProtocol(char* msg, int msgLen, Protocol* protocol, int* usedLen)
 	for (int i = 0; i < count; i++)
 	{
 		ProtocolCMD* cmd = cmds + i;
+		memset(cmd, 0, sizeof(ProtocolCMD));
+
 		cmd->type = *(uint8_t*)msg;
 		msg += sizeof(uint8_t);
 
 		cmd->keyLen = *(int*)msg;
 		msg += sizeof(int);
 
-		cmd->key = (char*)malloc(cmd->keyLen);
-		memcpy(cmd->key, msg, cmd->keyLen);
-		msg += cmd->keyLen;
+		if (cmd->keyLen != 0)
+		{
+			cmd->key = (char*)malloc(cmd->keyLen);
+			memcpy(cmd->key, msg, cmd->keyLen);
+			msg += cmd->keyLen;
+		}
 
 		cmd->valueLen = *(int*)msg;
 		msg += sizeof(int);
 
-		cmd->value = (char*)malloc(cmd->valueLen);
-		memcpy(cmd->value, msg, cmd->valueLen);
-		msg += cmd->valueLen;
+		if (cmd->valueLen != 0)
+		{
+			cmd->value = (char*)malloc(cmd->valueLen);
+			memcpy(cmd->value, msg, cmd->valueLen);
+			msg += cmd->valueLen;
+		}
 	}
 	protocol->pCmd = cmds;
 	*usedLen = cmdLen + g_protocolDescribeLen;
@@ -139,4 +147,71 @@ int initProtocol(Protocol* protocol, short cmdCount)
 	}
 
 	return 0;
+}
+
+int serializeProtocolCMD(ProtocolCMD* cmd, char** msg, int* msgLen)
+{
+	if (cmd == NULL)
+	{
+		return eFormatError;
+	}
+	*msgLen = sizeof(int) + sizeof(cmd->type)
+		+ sizeof(cmd->keyLen) + sizeof(cmd->valueLen)
+		+ cmd->keyLen + cmd->valueLen;
+
+	char* data = (char*)kvs_malloc(*msgLen);
+	*msg = data;
+
+	*(int*)data = *msgLen;
+	data += sizeof(int);
+
+	*(uint8_t*)data = cmd->type;
+	data += sizeof(uint8_t);
+
+	*(int*)data = cmd->keyLen;
+	data += sizeof(int);
+
+	*(int*)data = cmd->valueLen;
+	data += sizeof(int);
+
+	memcpy(data, cmd->key, cmd->keyLen);
+	data += cmd->keyLen;
+
+	memcpy(data, cmd->value, cmd->valueLen);
+
+	return eNoError;
+}
+
+int analysisProtocolCMD(char* msg, int msgLen, ProtocolCMD* cmd)
+{
+	if (msg == NULL
+		|| cmd == NULL
+		|| msgLen <= 4)
+	{
+		return -1;
+	}
+
+	int dataLen = *(int*)msg;
+	msg += sizeof(int);
+	if (dataLen > msgLen)
+	{
+		return -1;
+	}
+
+	cmd->type = *(uint8_t*)msg;
+	msg += sizeof(uint8_t);
+
+	cmd->keyLen = *(int*)msg;
+	msg += sizeof(int);
+
+	cmd->valueLen = *(int*)msg;
+	msg += sizeof(int);
+
+	cmd->key = msg;
+	msg += cmd->keyLen;
+
+	cmd->value = msg;
+	msg += cmd->valueLen;
+
+	return dataLen;
 }

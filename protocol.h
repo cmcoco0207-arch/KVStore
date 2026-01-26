@@ -41,3 +41,8 @@ int serializeProtocol(Protocol* protocol, char** msg, int* msgLen);
 
 //初始化cmd头部的描述
 int initProtocol(Protocol* protocol, short cmdCount);
+
+int serializeProtocolCMD(ProtocolCMD* cmd, char** msg, int* msgLen);
+
+//return used len
+int analysisProtocolCMD(char* msg, int msgLen, ProtocolCMD* cmd);

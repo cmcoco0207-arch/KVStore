@@ -219,6 +219,8 @@ void createMasterSyncTool(SyncTool* tool, short port)
 
 	tool->cmdQueue.header = (CMDSKNode*)malloc(sizeof(CMDSKNode));
 	tool->cmdQueue.tail = (CMDSKNode*)malloc(sizeof(CMDSKNode));
+	tool->cmdQueue.header->next = NULL;
+	tool->cmdQueue.tail->next = NULL;
 
 	memset(&tool->clFd, -1, sizeof(tool->clFd));
 
@@ -232,6 +234,8 @@ void createSlaverSyncTool(SyncTool* tool, int ip, short port)
 
 	tool->cmdQueue.header = (CMDSKNode*)malloc(sizeof(CMDSKNode));
 	tool->cmdQueue.tail = (CMDSKNode*)malloc(sizeof(CMDSKNode));
+	tool->cmdQueue.header->next = NULL;
+	tool->cmdQueue.tail->next = NULL;
 
 	pthread_mutex_init(&tool->mutex, NULL);
 
@@ -301,8 +305,8 @@ void closeSyncTool(SyncTool* tool)
 		freeNode(node);
 	}
 
-	freeNode(tool->cmdQueue.header);
-	freeNode(tool->cmdQueue.tail);
+	free(tool->cmdQueue.header);
+	free(tool->cmdQueue.tail);
 
 }
 

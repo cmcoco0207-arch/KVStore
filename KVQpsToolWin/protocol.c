@@ -54,22 +54,30 @@ int analysisProtocol(char* msg, int msgLen, Protocol* protocol, int* usedLen)
 	for (int i = 0; i < count; i++)
 	{
 		ProtocolCMD* cmd = cmds + i;
+		memset(cmd, 0, sizeof(ProtocolCMD));
+
 		cmd->type = *(uint8_t*)msg;
 		msg += sizeof(uint8_t);
 
 		cmd->keyLen = *(int*)msg;
 		msg += sizeof(int);
 
-		cmd->key = (char*)je_malloc(cmd->keyLen);
-		memcpy(cmd->key, msg, cmd->keyLen);
-		msg += cmd->keyLen;
+		if (cmd->keyLen != 0)
+		{
+			cmd->key = (char*)je_malloc(cmd->keyLen);
+			memcpy(cmd->key, msg, cmd->keyLen);
+			msg += cmd->keyLen;
+		}
 
 		cmd->valueLen = *(int*)msg;
 		msg += sizeof(int);
 
-		cmd->vlaue = (char*)je_malloc(cmd->valueLen);
-		memcpy(cmd->vlaue, msg, cmd->valueLen);
-		msg += cmd->valueLen;
+		if (cmd->valueLen != 0)
+		{
+			cmd->value = (char*)je_malloc(cmd->valueLen);
+			memcpy(cmd->value, msg, cmd->valueLen);
+			msg += cmd->valueLen;
+		}
 	}
 	protocol->pCmd = cmds;
 	*usedLen = cmdLen + g_protocolDescribeLen;
@@ -120,7 +128,7 @@ int serializeProtocol(Protocol* protocol, char** msg, int* msgLen)
 		*(int*)binyMsg = cmd->valueLen;
 		binyMsg += sizeof(int);
 
-		memcpy(binyMsg, cmd->vlaue, cmd->valueLen);
+		memcpy(binyMsg, cmd->value, cmd->valueLen);
 		binyMsg += cmd->valueLen;
 	}
 

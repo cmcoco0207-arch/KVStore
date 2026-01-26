@@ -16,12 +16,10 @@
 extern kvs_array_t global_array;
 #endif
 SyncTool g_sync;
-
+FILE* g_modifiFile = NULL;
 RBTree g_rbTree;
 HashTable g_hash;
 SkipList g_skipList;
-
-RBTree g_rbTreeMod;
 
 SerializeBufferInfor* cbOprInfor = NULL;
 int cbOprPos = -1;
@@ -50,7 +48,7 @@ void exitKVStore()
 		case eArray:
 		{
 			bufferInfor.count = global_array.total;
-			mallocBufferInfor(bufferInfor.count);
+			mallocBufferInfor(&bufferInfor);
 			for (uint i = 0; i < bufferInfor.count; i++)
 			{
 				bufferInfor.keys[i].buffer = global_array.table[i].key.buffer;
@@ -63,15 +61,14 @@ void exitKVStore()
 		break;
 		case eRbtree:
 		{
-			bufferInfor.count = (uint)rbTreeSize(&g_rbTreeMod);
-			mallocBufferInfor(bufferInfor.count);
+			bufferInfor.count = (uint)rbTreeSize(&g_rbTree);
+			mallocBufferInfor(&bufferInfor);
 
 			cbOprInfor = &bufferInfor;
 			cbOprPos = 0;
 			rbTreeTraverse(&g_rbTree, &trCB);
 			cbOprInfor = NULL;
 			cbOprPos = 0;
-			uint pos = 0;
 		}
 		break;
 		case eHash:
@@ -84,12 +81,18 @@ void exitKVStore()
 			hashTraverse(&g_hash, &trCB);
 			cbOprInfor = NULL;
 			cbOprPos = 0;
-			uint pos = 0;
 		}
 		break;
 		case eSkipList:
 		{
+			bufferInfor.count = skipListCount(&g_skipList);
+			mallocBufferInfor(&bufferInfor);
 
+			cbOprInfor = &bufferInfor;
+			cbOprPos = 0;
+			skipListTraverse(&g_skipList, &trCB);
+			cbOprInfor = NULL;
+			cbOprPos = 0;
 		}
 		break;
 		default:
@@ -101,27 +104,7 @@ void exitKVStore()
 	}
 	else if (_config.workMode == eModifi)
 	{
-		time_t currentTime = { 0 };
-		struct tm* info;
-		time(&currentTime);
-		info = localtime(&currentTime);
-		char fileName[64] = {};
-		strftime(fileName, sizeof(fileName), "./mod_%Y%m%d_%H%M%S.kv.db", info);
-
-		SerializeBufferInfor bufferInfor = {};
-		bufferInfor.version = 1;
-		bufferInfor.count = (uint)rbTreeSize(&g_rbTreeMod);
-		mallocBufferInfor(&bufferInfor);
-
-		cbOprInfor = &bufferInfor;
-		cbOprPos = 0;
-		rbTreeTraverse(&g_rbTreeMod, &trCB);
-		cbOprInfor = NULL;
-		cbOprPos = 0;
-		uint pos = 0;
-
-		serializeArrayOut(fileName, &bufferInfor);
-		freeBufferInfor(&bufferInfor);
+		fclose(g_modifiFile);
 	}
 
 	_exitKV = 1;
@@ -145,6 +128,7 @@ static int kvSet(CharP* key, CharP* value)
 	case eRbtree:
 	{
 		res = rbTreeSet(&g_rbTree, key, value);
+		CharP* temp = rbTreeGet(&g_rbTree, key);
 	}
 	break;
 	case eHash:
@@ -159,10 +143,6 @@ static int kvSet(CharP* key, CharP* value)
 	break;
 	default:
 		break;
-	}
-	if (_config.workMode == eModifi)
-	{
-		hashSet(&g_hash, key, value);
 	}
 	return res;
 }
@@ -223,13 +203,6 @@ static int kvDel(CharP* key)
 	default:
 		break;
 	}
-	if (_config.workMode == eModifi)
-	{
-		CharP* value = (CharP*)kvs_malloc(sizeof(CharP));
-		value->buffer = NULL;
-		value->length = 0;
-		hashSet(&g_rbTreeMod, key, value);
-	}
 	return res;
 }
 static int kvMod(CharP* key, CharP* value)
@@ -259,11 +232,6 @@ static int kvMod(CharP* key, CharP* value)
 	break;
 	default:
 		break;
-	}
-	if (_config.workMode == eModifi)
-	{
-		rbTreeSet(&g_rbTreeMod, key, value);
-		rbTreeMod(&g_rbTreeMod, key, value);
 	}
 	return res;
 }
@@ -297,8 +265,9 @@ static int kvExist(CharP* key)
 	return -1;
 }
 
-int doCMD(ProtocolCMD* cmd, CharP* reply)
+static int doCMD(ProtocolCMD* cmd, CharP* reply)
 {
+
 	CharP res = {};
 
 	CharP key = { .buffer = cmd->key,.length = cmd->keyLen };
@@ -382,7 +351,9 @@ int doCMD(ProtocolCMD* cmd, CharP* reply)
 	{
 		return eOprError;
 	}
-	*reply = res;
+
+	if (reply != NULL)
+		*reply = res;
 	return eNoError;
 }
 
@@ -412,7 +383,24 @@ static int kvsEventCB(ProtocolCMD* cmd, CharP* reply)
 		}
 	}
 
-	return doCMD(cmd, reply);
+	if (_config.workMode == eModifi
+		&& (cmd->type == eCmdSet
+			|| cmd->type == eCmdMod
+			|| cmd->type == eCmdDel))
+	{
+		char* data = NULL;
+		int len = 0;
+		if (serializeProtocolCMD(cmd, &data, &len) != eNoError)
+		{
+			printf("serializeProtocolCMD fail\n");
+		}
+		else
+		{
+			fwrite(data, len, 1, g_modifiFile);
+			kvs_free(data);
+		}
+	}
+	return doCMD(cmd, reply);;
 }
 //
 //int kvs_protocol(char* msg, int length, char* response) {  //
@@ -454,23 +442,82 @@ static int init_kvengine(void) {
 		skipListCreate(&g_skipList);
 	}
 
-	if (_config.workMode == eModifi)
-	{
-		memset(&g_rbTreeMod, 0, sizeof(RBTree));
-		rbTreeCreate(&g_rbTreeMod);
-	}
 	if (_config.kvdb != NULL)
 	{
-		SerializeBufferInfor bufferInfor = {};
-		serializeArrayIn(_config.kvdb, &bufferInfor);
-		for (uint i = 0; i < bufferInfor.count; i++)
+		if (strncmp(_config.kvdb, "all", 3) == 0)
 		{
-			char* key = bufferInfor.keys[i].buffer;
-			char* value = bufferInfor.values[i].buffer;
+			SerializeBufferInfor bufferInfor = {};
+			serializeArrayIn(_config.kvdb, &bufferInfor);
+			printf(_config.kvdb);
+			printf("Load all kvengine:%d\n", bufferInfor.count);
+			for (uint i = 0; i < bufferInfor.count; i++)
+			{
+				CharP* key = &bufferInfor.keys[i];
+				CharP* value = &bufferInfor.values[i];
 
-			kvSet(key, value);
+				kvSet(key, value);
+			}
+			freeBufferInfor(&bufferInfor);
 		}
-		freeBufferInfor(&bufferInfor);
+		else
+		{
+			printf("Load mod kvengine\n\n");
+
+			FILE* fileP = fopen(_config.kvdb, "rb");
+
+			if (fileP != NULL)
+			{
+				char* buffer = (char*)kvs_malloc(8192);
+				int surplusSize = 0;
+				while (1)
+				{
+					size_t nSize = fread(buffer + surplusSize, 1, 8192 - surplusSize, fileP);
+					if (nSize == 0)
+						break;
+					int pos = 0;
+					nSize += surplusSize;
+					while (1)
+					{
+						ProtocolCMD cmd = {};
+						int res = analysisProtocolCMD(buffer + pos, nSize - pos, &cmd);
+						if (res == -1)
+							break;
+						CharP temp = {};
+						doCMD(&cmd, &temp);
+						destroyChar(&temp);
+						pos += res;
+					}
+					surplusSize = nSize - pos;
+					if (surplusSize != 0)
+					{
+						memcpy(buffer, buffer + pos, surplusSize);
+						memset(buffer + surplusSize, 0, pos);
+					}
+				}
+
+				kvs_free(buffer);
+				fclose(fileP);
+			}
+
+		}
+		printf("Load finish\n");
+	}
+
+	if (_config.workMode == eModifi)
+	{
+		time_t currentTime = { 0 };
+		struct tm* info;
+		time(&currentTime);
+		info = localtime(&currentTime);
+		char fileName[64] = {};
+		strftime(fileName, sizeof(fileName), "./mod_%Y%m%d_%H%M%S.kv.db", info);
+
+		g_modifiFile = fopen(fileName, "wb");
+		if (g_modifiFile == NULL)
+		{
+			printf("fopen fail\n");
+			exit(-1);
+		}
 	}
 
 	memset(&g_sync, 0, sizeof(SyncTool));
@@ -505,10 +552,7 @@ static void dest_kvengine(void) {
 	{
 		skipListDestory(&g_skipList);
 	}
-	if (_config.workMode == eModifi)
-	{
-		rbTreeDestory(&g_rbTreeMod);
-	}
+
 	if (_config.kvdb != NULL)
 	{
 		free(_config.kvdb);
@@ -523,9 +567,9 @@ static void initConfig(char* configFile)
 	_config.startPort = 8000;
 	_config.portCount = 100;
 	_config.netMode = eRector;
-	_config.structure = eRbtree;
+	_config.structure = eSkipList;
 	_config.workMode = eAllData;
-	_config.grade = eMaster;
+	_config.grade = eSlaver;
 	_config.kvdb = NULL;
 	_config.mainIP = 0;
 	_config.mainPort = 0;
@@ -545,6 +589,8 @@ static void initConfig(char* configFile)
 		{
 			continue;
 		}
+		if (value[strlen(value) - 1] == '\n')
+			value[strlen(value) - 1] = 0;
 		char* endP = NULL;
 		int val = strtol(value, endP, 10);
 
