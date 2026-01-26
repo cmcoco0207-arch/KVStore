@@ -50,6 +50,8 @@ static CMDSKNode* queuePop(CMDNodeQueue* queue)
 	CMDSKNode* node = queue->header->next;
 	if (node != NULL)
 		queue->header->next = node->next;
+	if (queue->tail->next == node)
+		queue->tail->next = NULL;
 	return node;
 }
 
@@ -66,9 +68,17 @@ static void* doRunMaster(void* arg)
 		pthread_mutex_unlock(&tool->mutex);
 
 		int clFd = accept(tool->fd, NULL, NULL);
-		if (clFd == 0)
+		if (clFd > 0)
 		{
-			tool->clFd[clFd] = clFd;
+			if (clFd >= 1024)
+			{
+				close(clFd);
+			}
+			else
+			{
+				tool->clFd[clFd] = clFd;
+				setNoBlock(clFd);
+			}
 		}
 
 		if (node == NULL)
@@ -151,7 +161,7 @@ static void* doRunSlaver(void* arg)
 			if (msg != NULL)
 			{
 				memcpy(temp, msg, msgLen);
-				free(temp);
+				free(msg);
 
 				memcpy(temp + msgLen, buffer, res);
 				msgLen = res + msgLen;
@@ -172,6 +182,8 @@ static void* doRunSlaver(void* arg)
 				{
 					CMDSKNode* newNode = (CMDSKNode*)malloc(sizeof(CMDSKNode));
 					memset(newNode, 0, sizeof(CMDSKNode));
+					
+					newNode->cmd = *(prot.pCmd + i);
 
 					pthread_mutex_lock(&tool->mutex);
 					queuePush(&tool->cmdQueue, newNode);
@@ -208,7 +220,7 @@ void createMasterSyncTool(SyncTool* tool, short port)
 	tool->cmdQueue.header = (CMDSKNode*)malloc(sizeof(CMDSKNode));
 	tool->cmdQueue.tail = (CMDSKNode*)malloc(sizeof(CMDSKNode));
 
-	memset(&tool->clFd, -1, 1024);
+	memset(&tool->clFd, -1, sizeof(tool->clFd));
 
 	pthread_mutex_init(&tool->mutex, NULL);
 }
@@ -311,9 +323,9 @@ int pushCMD(SyncTool* tool, ProtocolCMD* cmd)
 	newNode->cmd.keyLen = cmd->keyLen;
 	newNode->cmd.valueLen = cmd->valueLen;
 
-	newNode->cmd.key = (char*)malloc(sizeof(cmd->keyLen));
+	newNode->cmd.key = (char*)malloc(cmd->keyLen);
 	memcpy(newNode->cmd.key, cmd->key, cmd->keyLen);
-	newNode->cmd.value = (char*)malloc(sizeof(cmd->valueLen));
+	newNode->cmd.value = (char*)malloc(cmd->valueLen);
 	memcpy(newNode->cmd.value, cmd->value, cmd->valueLen);
 
 	pthread_mutex_lock(&tool->mutex);
