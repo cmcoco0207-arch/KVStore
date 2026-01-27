@@ -165,7 +165,7 @@ int main(int argc, char** argv)
 
 
 
-	char* ip = argv[1];
+	/*char* ip = argv[1];
 	short port = static_cast<short>(atoi(argv[2]));
 	int range = atoi(argv[3]);
 	int count = atoi(argv[4]);
@@ -173,10 +173,16 @@ int main(int argc, char** argv)
 	if (count < range)
 	{
 		count = range;
-	}
+	}*/
+
+	const char* masterIp = "192.168.48.129";
+	short masterPort = 9000;
+
+	const char* slaveIp = "192.168.48.129";
+	short slavePort = 8000;
 
 
-#if 1  //全量持久化
+#if 0  //持久化
 	sockaddr_in addr = { 0 };
 	addr.sin_family = AF_INET;
 	int ret = inet_pton(AF_INET, ip, &addr.sin_addr);
@@ -188,13 +194,27 @@ int main(int argc, char** argv)
 #if 0  //QPS
 	sockaddr_in addr = { 0 };
 	addr.sin_family = AF_INET;
-	int ret = inet_pton(AF_INET, ip, &addr.sin_addr);
-	addr.sin_port = htons(port);
+	inet_pton(AF_INET, masterIp, &addr.sin_addr);
+	addr.sin_port = htons(masterPort);
 	//TestTool::qpsTest(addr, 1, 1000000);
-	TestTool::qpsTest(addr, 1, 100);
+	TestTool::qpsTest(addr, 1, 100000);
 	return 0;
 #endif
 
+#if 1  //主从同步
+	sockaddr_in mAddr = { 0 };
+	mAddr.sin_family = AF_INET;
+	inet_pton(AF_INET, masterIp, &mAddr.sin_addr);
+	mAddr.sin_port = htons(masterPort);
+
+	sockaddr_in sAddr = { 0 };
+	sAddr.sin_family = AF_INET;
+	inet_pton(AF_INET, slaveIp, &sAddr.sin_addr);
+	sAddr.sin_port = htons(slavePort);
+
+	TestTool::synchronization(mAddr, sAddr, 100000);
+	return 0;
+#endif
 
 #if 0
 	sockaddr_in addr = { 0 };
@@ -212,11 +232,11 @@ int main(int argc, char** argv)
 		{
 			count--;
 			continue;
-		}
+}
 		u_long mode = 1;
 		int iResult = ioctlsocket(fd, FIONBIO, &mode);
 		workThreads.emplace_back(std::thread(&doWork, fd, count / range, 1));
-	}
+}
 	if (count == 0)
 	{
 		std::cout << "No valid connection\n";

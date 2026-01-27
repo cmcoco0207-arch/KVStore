@@ -565,7 +565,7 @@ static void dest_kvengine(void) {
 static void initConfig(char* configFile)
 {
 	_config.startPort = 8000;
-	_config.portCount = 100;
+	_config.portCount = 1;
 	_config.netMode = eRector;
 	_config.structure = eSkipList;
 	_config.workMode = eAllData;

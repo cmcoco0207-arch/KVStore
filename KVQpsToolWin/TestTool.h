@@ -8,7 +8,7 @@ class TestTool
 public:
 	static void qpsTest(sockaddr_in serverAddr, int groupSize, size_t count);
 	static void fullPersistentStorage(sockaddr_in serverAddr, size_t count);
-
+	static void synchronization(sockaddr_in masterServerAddr, sockaddr_in slaveServerAddr, size_t count);
 
 
 

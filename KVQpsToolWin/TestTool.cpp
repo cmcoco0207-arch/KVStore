@@ -9,6 +9,7 @@ extern "C"
 {
 #include"protocol.h"
 }
+#define SEED std::chrono::high_resolution_clock::now().time_since_epoch().count()
 RandomStringGenerator TestTool::_strRandom16(1, 15);
 RandomStringGenerator TestTool::_strRandom32(16, 31);
 RandomStringGenerator TestTool::_strRandom64(32, 63);
@@ -133,7 +134,7 @@ void TestTool::qpsTest(sockaddr_in serverAddr, int groupSize, size_t count)
 	u_long mode = 1;
 	int iResult = ioctlsocket(fd, FIONBIO, &mode);
 
-	std::mt19937 rng(987789);
+	std::mt19937 rng(static_cast<uint32_t>(SEED));
 	std::uniform_int_distribution<int> dist(0, 8);
 
 	char buffer[2048] = {};
@@ -264,7 +265,7 @@ void TestTool::fullPersistentStorage(sockaddr_in serverAddr, size_t count)
 	{
 		return;
 	}
-	std::mt19937 rng(987789);
+	std::mt19937 rng(static_cast<uint32_t>(SEED));
 	std::uniform_int_distribution<int> dist(0, 8);
 
 
@@ -422,6 +423,166 @@ void TestTool::fullPersistentStorage(sockaddr_in serverAddr, size_t count)
 	}
 	if (fd != INVALID_SOCKET)
 		closesocket(fd);
+	std::cout << "finish\n";
+	std::cout << "fail number:" << failCount << "\n";
+	std::cout << "success number:" << successCount << "\n";
+}
+
+void TestTool::synchronization(sockaddr_in masterServerAddr, sockaddr_in slaveServerAddr, size_t count)
+{
+	//连接主机Set数据
+	SOCKET fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (connect(fd, reinterpret_cast<sockaddr*>(&masterServerAddr), sizeof(sockaddr_in)) != 0)
+	{
+		std::cout << "connect fail" << std::endl;
+		return;
+	}
+	u_long mode = 1;
+	int iResult = ioctlsocket(fd, FIONBIO, &mode);
+
+	std::mt19937 rng(static_cast<uint32_t>(SEED));
+	std::uniform_int_distribution<int> dist(0, 8);
+
+
+	std::map<std::string, std::string> requestedMap;
+	char buffer[2048] = {};
+
+	Protocol reqPro = {};
+	ProtocolCMD reqCmd = {};
+	std::cout << "Set to master\n";
+	for (size_t i = 0; i < count; i++)
+	{
+		reqPro = {};
+		reqCmd = {};
+
+		std::string key = (*_strRandoms[dist(rng)])();
+		std::string value = (*_strRandoms[dist(rng)])();
+
+		reqCmd.type = eCmdSet;
+		reqCmd.keyLen = key.size();
+		reqCmd.key = (char*)je_malloc(reqCmd.keyLen);
+		memcpy(reqCmd.key, key.c_str(), reqCmd.keyLen);
+
+		reqCmd.valueLen = value.size();
+		reqCmd.value = (char*)je_malloc(reqCmd.valueLen);
+		memcpy(reqCmd.value, value.c_str(), reqCmd.valueLen);
+
+		reqPro.pCmd = &reqCmd;
+		initProtocol(&reqPro, 1);
+		//请求
+		Protocol recvPro = {};
+		if (!request(fd, reqPro, recvPro))
+		{
+			std::cout << "request fail\n";
+			je_free(reqCmd.key);
+			je_free(reqCmd.value);
+			closesocket(fd);
+			return;
+		}
+
+		if (recvPro.cmdCount != 1)
+		{
+			std::cout << "request result is incorrect\n";
+			continue;
+		}
+		ProtocolCMD* replyCmd = recvPro.pCmd;
+		if (replyCmd->type == CMDType::eCmdReply)
+		{
+			std::string replyValue(replyCmd->value, replyCmd->valueLen);
+			if (replyValue == "OK")
+			{
+				requestedMap[key] = value;
+			}
+			else
+			{
+				std::cout << "error in return value" << '\n';
+			}
+		}
+		else
+		{
+			std::cout << "request result is incorrect" << '\n';
+		}
+		je_free(replyCmd->key);
+		je_free(replyCmd->value);
+		je_free(replyCmd);
+	}
+
+
+	//从从机上读取
+	std::cout << "Get from slave\n";
+	closesocket(fd);
+
+	fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (connect(fd, reinterpret_cast<sockaddr*>(&slaveServerAddr), sizeof(sockaddr_in)) != 0)
+	{
+		std::cout << "connect fail" << std::endl;
+		return;
+	}
+
+	ioctlsocket(fd, FIONBIO, &mode);
+
+	Protocol verifyPro = {};
+	ProtocolCMD verifyCmd = {};
+	int failCount = 0;
+	int successCount = 0;
+	for (const auto& pair : requestedMap)
+	{
+		const std::string& key = pair.first;
+
+		verifyCmd = {};
+		verifyCmd.type = CMDType::eCmdGet;
+		verifyCmd.keyLen = key.size();
+		verifyCmd.key = (char*)je_malloc(verifyCmd.keyLen);
+		memcpy(verifyCmd.key, key.c_str(), verifyCmd.keyLen);
+
+		verifyPro.pCmd = &verifyCmd;
+		initProtocol(&verifyPro, 1);
+
+		Protocol replyPro = {};
+		if (!request(fd, verifyPro, replyPro))
+		{
+			std::cout << "request fail\n";
+			je_free(verifyCmd.key);
+			closesocket(fd);
+			return;
+		}
+
+		if (replyPro.cmdCount != 1)
+		{
+			std::cout << "request result is incorrect\n";
+			continue;
+		}
+		ProtocolCMD* replyCmd = replyPro.pCmd;
+		if (replyCmd->type == CMDType::eCmdReply)
+		{
+			std::string replyKey(replyCmd->key, replyCmd->keyLen);
+			std::string replyValue(replyCmd->value, replyCmd->valueLen);
+
+			if (replyKey == key
+				&& requestedMap[key] == replyValue)
+			{
+				//std::cout << "pass =====>>:" << toHexUpper(key) << "\n\n";
+				successCount++;
+			}
+			else
+			{
+				failCount++;
+				std::cout << "not pass =====>>:" << toHexUpper(key) << "\n\n";
+				std::cin.get();
+			}
+		}
+		else
+		{
+			failCount++;
+			std::cout << "request result is incorrect" << '\n';
+		}
+		je_free(replyCmd->key);
+		je_free(replyCmd->value);
+		je_free(replyCmd);
+	}
+	if (fd != INVALID_SOCKET)
+		closesocket(fd);
+
 	std::cout << "finish\n";
 	std::cout << "fail number:" << failCount << "\n";
 	std::cout << "success number:" << successCount << "\n";

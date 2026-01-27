@@ -107,7 +107,7 @@ static void* doRunMaster(void* arg)
 			int sendLen = 0;
 			while (!(sendLen == len))
 			{
-				int res = send(i, msg + sendLen, len - sendLen, 0);
+				int res = send(i, msg + sendLen, len - sendLen, MSG_NOSIGNAL);
 				if (res <= 0)
 				{
 					tool->clFd[i] = -1;
@@ -127,7 +127,8 @@ static void* doRunSlaver(void* arg)
 {
 	SyncTool* tool = (SyncTool*)arg;
 	int flage = 1;
-
+	char* msg = NULL;
+	int msgLen = 0;
 	char buffer[2048] = {};
 	while (flage)
 	{
@@ -135,25 +136,33 @@ static void* doRunSlaver(void* arg)
 		flage = tool->flage;
 		pthread_mutex_unlock(&tool->mutex);
 
-		memset(buffer, 0, 2048);
-		char* msg = NULL;
-		int msgLen = 0;
 		while (1)
 		{
-			int res = recv(tool->fd, buffer, 2048, 0);
+			memset(buffer, 0, 2048);
+			int res = recv(tool->fd, buffer, 2048, MSG_NOSIGNAL);
 			if (res < 0)
 			{
 				if (errno == EAGAIN
 					|| errno == EWOULDBLOCK)
 				{
-					continue;
+					break;
 				}
 				flage = 0;
+				if (msg != NULL)
+				{
+					free(msg);
+					msgLen = 0;
+				}
 				break;
 			}
 			else if (res == 0)
 			{
 				flage = 0;
+				if (msg != NULL)
+				{
+					free(msg);
+					msgLen = 0;
+				}
 				break;
 			}
 
@@ -173,23 +182,36 @@ static void* doRunSlaver(void* arg)
 			}
 			msg = temp;
 
-			int used = 0;
-			Protocol prot = {};
-			res = analysisProtocol(msg, msgLen, &prot, &used);
-			if (res == eFormatError)
+			while (1)
 			{
+				int used = 0;
+				Protocol prot = {};
+				res = analysisProtocol(msg, msgLen, &prot, &used);
+				if (res != eNoError)
+					break;
 				for (int i = 0; i < prot.cmdCount; i++)
 				{
 					CMDSKNode* newNode = (CMDSKNode*)malloc(sizeof(CMDSKNode));
 					memset(newNode, 0, sizeof(CMDSKNode));
-					
+
 					newNode->cmd = *(prot.pCmd + i);
 
 					pthread_mutex_lock(&tool->mutex);
 					queuePush(&tool->cmdQueue, newNode);
 					pthread_mutex_unlock(&tool->mutex);
 				}
-				break;
+				int subLen = msgLen - used;
+				if (subLen == 0)
+				{
+					free(msg);
+					msg = NULL;
+					msgLen = 0;
+				}
+				else
+				{
+					memcpy(msg, msg + used, subLen);
+					msgLen = subLen;
+				}
 			}
 		}
 
@@ -201,10 +223,10 @@ void createMasterSyncTool(SyncTool* tool, short port)
 {
 	if (tool == NULL)
 		return;
+	tool->mode = eMaster;
 
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	tool->fd = fd;
-
 	int opt = 1;
 	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 	setNoBlock(fd);
@@ -231,6 +253,7 @@ void createSlaverSyncTool(SyncTool* tool, int ip, short port)
 {
 	if (tool == NULL)
 		return;
+	tool->mode = eSlaver;
 
 	tool->cmdQueue.header = (CMDSKNode*)malloc(sizeof(CMDSKNode));
 	tool->cmdQueue.tail = (CMDSKNode*)malloc(sizeof(CMDSKNode));
@@ -250,6 +273,7 @@ void createSlaverSyncTool(SyncTool* tool, int ip, short port)
 	int res = connect(fd, (struct sockaddr*)&servaddr, sizeof(struct sockaddr));
 	if (res != 0)
 	{
+		printf("connect master failed: %s\n", strerror(errno));
 		return;
 	}
 
