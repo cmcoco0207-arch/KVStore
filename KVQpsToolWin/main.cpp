@@ -191,17 +191,18 @@ int main(int argc, char** argv)
 	return 0;
 #endif
 
-#if 0  //QPS
+#if 1  //QPS
 	sockaddr_in addr = { 0 };
 	addr.sin_family = AF_INET;
 	inet_pton(AF_INET, masterIp, &addr.sin_addr);
 	addr.sin_port = htons(masterPort);
-	//TestTool::qpsTest(addr, 1, 1000000);
-	TestTool::qpsTest(addr, 1, 100000);
+	//TestTool::qpsTest(addr, 3, 1000000);
+	//TestTool::qpsTest(addr, 3, 10000);
+	TestTool::qpsTest(addr, 1, 1000000);
 	return 0;
 #endif
 
-#if 1  //主从同步
+#if 0  //主从同步
 	sockaddr_in mAddr = { 0 };
 	mAddr.sin_family = AF_INET;
 	inet_pton(AF_INET, masterIp, &mAddr.sin_addr);
