@@ -89,12 +89,12 @@ bool TestTool::sendAll(SOCKET fd, const char* msg, int msgLen)
 bool TestTool::recvProtocol(SOCKET fd, Protocol& prot)
 {
 	prot = {};
-	char buffer[2048] = {};
-	std::vector<char> recvBuffer;
+	char buffer[10240] = {};
+	static std::vector<char> recvBuffer;
 	while (true)
 	{
-		memset(buffer, 0, 2048);
-		int res = recv(fd, buffer, 2048, 0);
+		memset(buffer, 0, 10240);
+		int res = recv(fd, buffer, 10240, 0);
 		if (res <= 0)
 		{
 			if (res == 0)
@@ -117,6 +117,7 @@ bool TestTool::recvProtocol(SOCKET fd, Protocol& prot)
 		int used = 0;
 		if (analysisProtocol(recvBuffer.data(), recvBuffer.size(), &prot, &used) == 0)
 		{
+			recvBuffer.erase(recvBuffer.begin(), recvBuffer.begin() + used);
 			return true;
 		}
 	}
@@ -140,15 +141,14 @@ void TestTool::qpsTest(sockaddr_in serverAddr, int groupSize, size_t count)
 	char buffer[2048] = {};
 
 	Protocol reqPro = {};
-	std::vector<ProtocolCMD>reqCmds;
-	reqCmds.resize(groupSize);
-	memset(reqCmds.data(), 0, sizeof(ProtocolCMD) * groupSize);
 
-	auto freeCMDs = [](std::vector<ProtocolCMD>& cmds)
+	ProtocolCMD* reqCmds = (ProtocolCMD*)je_malloc(sizeof(ProtocolCMD) * groupSize);
+
+	auto freeCMDs = [&]()
 		{
-			for (size_t i = 0; i < cmds.size(); i++)
+			for (size_t i = 0; i < groupSize; i++)
 			{
-				ProtocolCMD* cmd = &cmds[i];
+				ProtocolCMD* cmd = &reqCmds[i];
 				if (cmd->key != nullptr)
 				{
 					je_free(cmd->key);
@@ -171,7 +171,7 @@ void TestTool::qpsTest(sockaddr_in serverAddr, int groupSize, size_t count)
 	for (size_t i = 0; i < count; i++)
 	{
 		reqPro = {};
-		freeCMDs(reqCmds);
+		freeCMDs();
 		for (size_t j = 0; j < groupSize; j++)
 		{
 			std::string key = (*_strRandoms[dist(rng)])();
@@ -189,14 +189,14 @@ void TestTool::qpsTest(sockaddr_in serverAddr, int groupSize, size_t count)
 			memcpy(cmd->value, value.c_str(), cmd->valueLen);
 		}
 
-		reqPro.pCmd = reqCmds.data();
+		reqPro.pCmd = reqCmds;
 		initProtocol(&reqPro, groupSize);
 		//请求
 		Protocol recvPro = {};
 		if (!request(fd, reqPro, recvPro))
 		{
 			std::cout << "request fail\n";
-			freeCMDs(reqCmds);
+			freeCMDs();
 			failCount++;
 			continue;
 		}
@@ -208,7 +208,7 @@ void TestTool::qpsTest(sockaddr_in serverAddr, int groupSize, size_t count)
 		}
 		for (size_t j = 0; j < recvPro.cmdCount; j++)
 		{
-			ProtocolCMD* replyCmd = &recvPro.pCmd[j];
+			ProtocolCMD* replyCmd = recvPro.pCmd + j;
 			if (replyCmd->type == CMDType::eCmdReply)
 			{
 				std::string replyValue(replyCmd->value, replyCmd->valueLen);
@@ -227,8 +227,9 @@ void TestTool::qpsTest(sockaddr_in serverAddr, int groupSize, size_t count)
 			}
 			je_free(replyCmd->key);
 			je_free(replyCmd->value);
-			je_free(replyCmd);
 		}
+		//连续数组
+		je_free(recvPro.pCmd);
 	}
 
 	closesocket(fd);

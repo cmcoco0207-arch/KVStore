@@ -61,7 +61,6 @@ int analysisProtocol(char* msg, int msgLen, Protocol* protocol, int* usedLen)
 
 		cmd->keyLen = *(int*)msg;
 		msg += sizeof(int);
-
 		if (cmd->keyLen != 0)
 		{
 			cmd->key = (char*)je_malloc(cmd->keyLen);

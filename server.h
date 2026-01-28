@@ -5,7 +5,7 @@
 #ifndef __SERVER_H__
 #define __SERVER_H__
 
-#define BUFFER_LENGTH		1024 *10
+#define BUFFER_LENGTH		1024 *100
 
 #define ENABLE_HTTP			0
 #define ENABLE_WEBSOCKET	0
