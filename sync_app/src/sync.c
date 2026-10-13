@@ -520,7 +520,7 @@ int queryValue(SyncCMD *cmd) {
   char *buffer = NULL;
   size_t bufferLen = 0;
   size_t bufferCapacity = 0;
-  static char recvBuffer[1048576] = {};//旁路同步都是大Value 直接使用1m的buffer
+  static char recvBuffer[1048576] = {}; // 旁路同步都是大Value 直接使用1m的buffer
   while (1) {
     if (waitSocketEvent(g_syncTool.udsFd, POLLIN, deadline) != 0) {
       fprintf(stderr, "wait UDS readable failed: %s\n", strerror(errno));
@@ -540,7 +540,8 @@ int queryValue(SyncCMD *cmd) {
       break;
     } else {
       if (appendQueryValueData(&buffer, &bufferLen, &bufferCapacity,
-                               recvBuffer, (size_t)ret) != 0) {
+                               recvBuffer, (size_t)ret)
+          != 0) {
         fprintf(stderr, "Failed to grow query value buffer\n");
         break;
       }
@@ -863,9 +864,15 @@ static void *doRun(void *arg) {
   while (1) {
     SyncCMD cmd = {};
     syncCount = 0;
+
+    vaildDevCount = updateDevArray(); // 查询可用的从机信息
+
     while (queueDequeue(&g_syncTool.cmdQueue, &cmd) == 0) {
       if (cmd.valueLen == VALUE_OVERSIZED_FLAG
           && cmd.opr == 1) { // SET 操作但没有 value，查询 value
+        if (vaildDevCount <= 0) {
+          continue;//没从从机的时候不查询，降低主机压力
+        }
         // 查询 value
         if (queryValue(&cmd) != 0) {
           fprintf(stderr, "Query value failed\n");
@@ -875,7 +882,7 @@ static void *doRun(void *arg) {
           continue;
         }
       }
-      vaildDevCount = updateDevArray(); // 查询可用的从机信息
+
       if (vaildDevCount <= 0) {
         free(cmd.key);
         free(cmd.value);

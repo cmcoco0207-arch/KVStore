@@ -16,6 +16,8 @@ int serializeProtocolCMD(ProtocolCMD *cmd, char **msg, size_t *msgLen)
 	*msgLen = sizeof(size_t) + sizeof(cmd->type) + sizeof(cmd->keyLen) + sizeof(cmd->valueLen) + cmd->keyLen + cmd->valueLen;
 
 	char *data = (char *)malloc(*msgLen);
+	if (data == NULL)
+		return eOprError;
 	*msg = data;
 
 	*(size_t *)data = (size_t)*msgLen;

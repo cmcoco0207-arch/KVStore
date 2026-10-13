@@ -46,6 +46,7 @@ typedef struct CopyBuffer {
   CharP *items;    // 写操作数组
   size_t count;    // 当前元素个数
   size_t capacity; // 数组容量
+  size_t bytes;    // 已缓存的命令字节数
 } CopyBuffer;
 
 typedef struct SlaveDev {
@@ -54,6 +55,7 @@ typedef struct SlaveDev {
   int ip;
 
   int state; // 同步状态 0：没有进行同步 1：已进行RDB尚未同步增量数据 2：已完成增量数据同步
+  int syncFd; // 握手所在的全量同步连接，仅主进程使用
   CopyBuffer copyBuffer;
 } SlaveDev;
 

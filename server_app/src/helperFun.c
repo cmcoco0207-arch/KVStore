@@ -126,6 +126,7 @@ void copyBufferInit(CopyBuffer *cb) {
   cb->items = NULL;
   cb->count = 0;
   cb->capacity = 0;
+  cb->bytes = 0;
 }
 
 int copyBufferAppend(CopyBuffer *cb, const char *data, size_t len) {
@@ -155,6 +156,7 @@ int copyBufferAppend(CopyBuffer *cb, const char *data, size_t len) {
   item->length = len;
 
   cb->count++;
+  cb->bytes += len;
   return 0;
 }
 
@@ -165,6 +167,7 @@ void copyBufferClear(CopyBuffer *cb) {
     destroyChar(cb->items + i);
   }
   cb->count = 0;
+  cb->bytes = 0;
 }
 
 void copyBufferDestroy(CopyBuffer *cb) {

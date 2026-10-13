@@ -23,6 +23,11 @@
 typedef int (*msg_handler)(int key, CharP *msg, char **response, int *replyLen);
 
 static msg_handler kvs_handler;
+static void (*connectionCloseCB)(int fd);
+
+void registerConnectionCloseCB(void (*cb)(int fd)) {
+  connectionCloseCB = cb;
+}
 
 int kvs_request(struct conn *c) {
 
@@ -147,6 +152,9 @@ static void freeFdBuffer(int fd) {
 static void closeConnection(int fd) {
   if (fd < 0 || fd >= CONNECTION_SIZE)
     return;
+
+  if (connectionCloseCB != NULL)
+    connectionCloseCB(fd);
 
   // 传入空消息，清理 dispatcher 中该 fd 对应的半包缓存。
   if (kvs_handler != NULL) {

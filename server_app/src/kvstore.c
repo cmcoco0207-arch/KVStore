@@ -40,6 +40,10 @@
 
 #define MaxKeyLen 4096
 #define NPOS ((size_t)-1)
+#define MAX_CONCURRENT_FULL_SYNCS 3
+#define MAX_COPY_BUFFER_BYTES (64U * 1024U * 1024U)
+
+extern void registerConnectionCloseCB(void (*cb)(int fd));
 
 // SyncTool g_sync;
 RBTree g_rbTree;
@@ -146,6 +150,40 @@ static int findSlaveDev(int key) {
       return (int)i;
   }
   return -1;
+}
+
+static int activeFullSyncCount(void) {
+  int count = 0;
+  for (int i = 0; i < SyncSlaveDevSize; i++) {
+    if (g_slaveDevs[i].devId != 0 && g_slaveDevs[i].syncFd > 0
+        && g_slaveDevs[i].state < 2)
+      count++;
+  }
+  return count;
+}
+
+static void clearFullSyncSlot(int index, const char *reason) {
+  SlaveDev *dev = &g_slaveDevs[index];
+  fprintf(stderr, "Full sync handle=%d fd=%d failed: %s\n",
+          dev->devId, dev->syncFd, reason);
+  SlaveDev empty = {};
+  if (slaveMapUpdate(index, &empty) != 0)
+    fprintf(stderr, "Clear full sync map slot %d failed: %s\n",
+            index, strerror(errno));
+  copyBufferDestroy(&dev->copyBuffer);
+  memset(dev, 0, sizeof(*dev));
+}
+
+static void onConnectionClosed(int fd) {
+  for (int i = 0; i < SyncSlaveDevSize; i++) {
+    SlaveDev *dev = &g_slaveDevs[i];
+    if (dev->devId == 0 || dev->syncFd != fd)
+      continue;
+    if (dev->state < 2)
+      clearFullSyncSlot(i, "connection closed");
+    else
+      dev->syncFd = 0;
+  }
 }
 
 // 建立带超时的非阻塞连接
@@ -264,13 +302,25 @@ static int notifyMasterDisconnect() {
 static void inputSlaveDevCopyBuffer(ProtocolCMD *cmd) {
   char *p = NULL;
   size_t len = 0;
-  serializeProtocolCMD(cmd, &p, &len);
+  if (serializeProtocolCMD(cmd, &p, &len) != 0) {
+    fprintf(stderr, "Serialize copy buffer command failed\n");
+    return;
+  }
 
   for (size_t i = 0; i < SyncSlaveDevSize; i++) {
     if (g_slaveDevs[i].devId != 0 && g_slaveDevs[i].state == 1) {
-      copyBufferAppend(&g_slaveDevs[i].copyBuffer, p, len);
+      CopyBuffer *cb = &g_slaveDevs[i].copyBuffer;
+      if (cb->bytes > MAX_COPY_BUFFER_BYTES
+          || len > MAX_COPY_BUFFER_BYTES - cb->bytes
+          || copyBufferAppend(cb, p, len) != 0) {
+        int fd = g_slaveDevs[i].syncFd;
+        clearFullSyncSlot((int)i, "CopyBuffer limit or allocation failure");
+        if (fd > 0)
+          shutdown(fd, SHUT_RDWR);
+      }
     }
   }
+  free(p);
 }
 
 SerializeBufferInfor *cbOprInfor = NULL;
@@ -388,7 +438,7 @@ static int checkFilename(const char *filename, int *type) {
 
 static int doCMD(ProtocolCMD *cmd, CharP *reply);
 
-static char *execRDB() {
+static int execRDBToPath(const char *fileName) {
   SerializeBufferInfor bufferInfor = {};
   bufferInfor.version = 1;
   switch (_config.structure) {
@@ -426,14 +476,7 @@ static char *execRDB() {
     break;
   }
 
-  struct timeval tv;
-  gettimeofday(&tv, NULL);
-  long long currentTime = (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
-  static char fileName[32] = {};
-  int size = sprintf(fileName, "%lld", currentTime);
-  strcpy(fileName + size, ".rdb.kv");
-
-  serializeArrayOut(fileName, &bufferInfor);
+  int result = serializeArrayOut((char *)fileName, &bufferInfor);
 
   for (size_t i = 0; i < bufferInfor.count; i++) {
     CharP *key = bufferInfor.keys + i;
@@ -442,6 +485,16 @@ static char *execRDB() {
     destroyChar(value);
   }
   freeBufferInfor(&bufferInfor);
+  return result;
+}
+
+static char *execRDB() {
+  struct timeval tv;
+  gettimeofday(&tv, NULL);
+  long long currentTime = (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+  static char fileName[32] = {};
+  snprintf(fileName, sizeof(fileName), "%lld.rdb.kv", currentTime);
+  execRDBToPath(fileName);
   return fileName;
 }
 
@@ -631,7 +684,6 @@ static int syncRDBFromMaster(int masterFd) {
     return -2;
   } else if (recvSize == 0) {
     printf("No RDB file data\n");
-    close(masterFd);
     return 0;
   }
 
@@ -759,8 +811,6 @@ static int syncCopyCacheFromMaster(int masterFd) {
 
 // 切换至从机模式 1.先同步RDB数据 2.再同步主服务器的缓冲区数据
 static int switchToSlave() {
-  // 清空数据
-  clearEngine();
   printf("Master addr:%s:%d\n", _config.mainIP, _config.mainPort);
 
   // 连接主服务器
@@ -838,18 +888,37 @@ static int switchToSlave() {
     size_t usedLen = 0;
     if (analysisResp(readP.buffer, readP.length, &replyResp, &usedLen) != 0) {
       destroyChar(&readP);
+      close(masterFd);
+      return -2;
+    }
+    if (replyResp.type == eError) {
+      fprintf(stderr, "Full sync handshake rejected: %.*s\n",
+              (int)replyResp.data.strData.dataLen, replyResp.data.strData.data);
+      freeResp(&replyResp, 0);
+      destroyChar(&readP);
+      close(masterFd);
       return -2;
     }
     ProtocolCMD cmd = {};
-    if (respToCMD(&replyResp, &cmd) != 0) {
+    if (respToCMD(&replyResp, &cmd) != 0
+        || cmd.type != eCmdSyncReplyHandshake) {
       freeResp(&replyResp, 0);
+      destroyChar(&readP);
+      close(masterFd);
       return -2;
     }
     CharP reply = {};
     doCMD(&cmd, &reply);
+    freeResp(&replyResp, 0);
+    destroyChar(&readP);
+    if (g_slaveHandle <= 0) {
+      close(masterFd);
+      return -2;
+    }
   } while (0);
 
   // 同步数据
+  clearEngine();
 
   // 请求RDB
   if (syncRDBFromMaster(masterFd) != 0) {
@@ -883,12 +952,18 @@ static int syncRDBToSlaver(SlaveDev *slaveDev) {
 
   int index = findSlaveDev(slaveDev->devId);
   if (slaveMapUpdate(index, slaveDev) != 0) {
-    fprintf(stderr, "Update dev state failed\n");
+    clearFullSyncSlot(index, "state 1 map update failed");
+    return -1;
   }
 
   pid_t pid = fork();
   if (pid > 0)
     return 0;
+  if (pid < 0) {
+    clearFullSyncSlot(index, "RDB fork failed");
+    return -1;
+  }
+  signal(SIGPIPE, SIG_IGN);
 
   // 调试用：把子进程 pid 打出来，照此 attach；attach 后把 dbg 置 0 继续
   // printf("[RDB child exec sync RDB] pid=%d 等待 attach\n", getpid());
@@ -898,26 +973,45 @@ static int syncRDBToSlaver(SlaveDev *slaveDev) {
   //   sleep(1);
 
   // 子进程进行RDB并返回结果
-  char *fileName = execRDB();
+  char fileName[] = ".sync-rdb-XXXXXX";
+  int tempFd = mkstemp(fileName);
+  if (tempFd < 0) {
+    perror("Create sync RDB file failed");
+    _exit(1);
+  }
+  close(tempFd);
+  int saveResult = execRDBToPath(fileName);
+  if (saveResult == -2) { // 空数据库没有 RDB 内容
+    size_t fileSize = 0;
+    int sent = sendAll(sessionFD, (char *)&fileSize, sizeof(fileSize)) == sizeof(fileSize);
+    unlink(fileName);
+    _exit(sent ? 0 : 1);
+  }
+  if (saveResult != 0) {
+    fprintf(stderr, "Create sync RDB failed: %d\n", saveResult);
+    unlink(fileName);
+    _exit(1);
+  }
   int fileFd = open(fileName, O_RDONLY);
   if (fileFd < 0) {
-    printf("Open RDB file fail\n");
-    close(fileFd);
-    exit(0);
+    perror("Open sync RDB file failed");
+    unlink(fileName);
+    _exit(1);
   }
   struct stat sb = {};
-  fstat(fileFd, &sb);
-  if (sb.st_size == 0) {
-    printf("RDB file is empty\n");
+  if (fstat(fileFd, &sb) != 0 || sb.st_size <= 0) {
+    fprintf(stderr, "Sync RDB file is empty or inaccessible\n");
     close(fileFd);
-    exit(0);
+    unlink(fileName);
+    _exit(1);
   }
 
   char *mapData = mmap(NULL, sb.st_size, PROT_READ, MAP_PRIVATE, fileFd, 0);
   if (mapData == MAP_FAILED) {
     printf("Mmap RDB file fail\n");
     close(fileFd);
-    exit(0);
+    unlink(fileName);
+    _exit(1);
   }
 
   size_t fileSize = sb.st_size;
@@ -925,56 +1019,58 @@ static int syncRDBToSlaver(SlaveDev *slaveDev) {
   printf("RDB file size:%zu\n", fileSize);
 
   // 发送头部描述信息
-  if (sendAll(sessionFD, (char *)&fileSize, sizeof(size_t)) != sizeof(size_t)) {
-    printf("Send RDB file size fail\n");
-    exit(0);
-  }
-
-  // 发送RDB
-  if (sendAll(sessionFD, mapData, fileSize) != fileSize) {
-    printf("Send RDB file fail\n");
-  }
-  printf("Send RDB file success\n");
+  int sent = sendAll(sessionFD, (char *)&fileSize, sizeof(size_t)) == sizeof(size_t)
+             && sendAll(sessionFD, mapData, fileSize) == fileSize;
+  if (!sent)
+    fprintf(stderr, "Send sync RDB failed for handle=%d\n", slaveDev->devId);
 
   munmap(mapData, sb.st_size);
   close(fileFd);
-  exit(0);
+  unlink(fileName);
+  _exit(sent ? 0 : 1);
 }
 
 static int syncCopyBufferToSlaver(SlaveDev *slaveDev) {
   if (slaveDev == NULL)
     return -1;
-
-  slaveDev->state = 2;
-
   int index = findSlaveDev(slaveDev->devId);
-  if (slaveMapUpdate(index, slaveDev) != 0) {
-    fprintf(stderr, "Update dev state failed\n");
-  }
-
   int sessionFd = g_CurrentSessionFd;
-
   CharP sendBuffer = {};
-
-  {
-    CopyBuffer *copyBuffer = &slaveDev->copyBuffer;
-    CharP buffer = {};
-    size_t count = copyBufferCount(copyBuffer);
-    for (size_t i = 0; i < count; i++) {
+  CopyBuffer *copyBuffer = &slaveDev->copyBuffer;
+  sendBuffer.length = copyBuffer->bytes;
+  if (sendBuffer.length > 0) {
+    sendBuffer.buffer = (char *)kvs_malloc(sendBuffer.length);
+    if (sendBuffer.buffer == NULL)
+      return -1;
+    size_t offset = 0;
+    for (size_t i = 0; i < copyBufferCount(copyBuffer); i++) {
       const CharP *cmdP = copyBufferAt(copyBuffer, i);
-      appendChar(&buffer, cmdP);
+      memcpy(sendBuffer.buffer + offset, cmdP->buffer, cmdP->length);
+      offset += cmdP->length;
     }
-    printf("Send copy buffer count:%zu size:%zu\n", count, buffer.length);
+  }
+  printf("Send copy buffer count:%zu size:%zu\n",
+         copyBufferCount(copyBuffer), sendBuffer.length);
 
-    sendBuffer.buffer = (char *)kvs_malloc(buffer.length);
-    memcpy(sendBuffer.buffer, buffer.buffer, buffer.length);
-    sendBuffer.length = buffer.length;
-    copyBufferDestroy(copyBuffer);
+  // 保留原有的 state=2 切换时机；发送完成确认另行设计。
+  slaveDev->state = 2;
+  if (slaveMapUpdate(index, slaveDev) != 0) {
+    destroyChar(&sendBuffer);
+    clearFullSyncSlot(index, "state 2 map update failed");
+    return -1;
   }
 
   pid_t pid = fork();
-  if (pid > 0)
+  if (pid > 0) {
+    copyBufferDestroy(copyBuffer);
     return 0;
+  }
+  if (pid < 0) {
+    destroyChar(&sendBuffer);
+    clearFullSyncSlot(index, "CopyBuffer fork failed");
+    return -1;
+  }
+  signal(SIGPIPE, SIG_IGN);
 
   // printf("[Child exec sync copy data] pid=%d 等待 attach\n", getpid());
   //  fflush(stdout);
@@ -986,13 +1082,13 @@ static int syncCopyBufferToSlaver(SlaveDev *slaveDev) {
   if (sendAll(sessionFd, (char *)&sendBuffer.length, sizeof(size_t)) != sizeof(size_t)) {
     destroyChar(&sendBuffer);
     printf("Send copy buffer size fail\n");
-    exit(0);
+    _exit(1);
   }
 
   if (sendBuffer.length == NPOS || sendBuffer.length == 0) {
     destroyChar(&sendBuffer);
     printf("No copy buffer data\n");
-    exit(0);
+    _exit(0);
   }
 
   // 发送数据
@@ -1000,11 +1096,12 @@ static int syncCopyBufferToSlaver(SlaveDev *slaveDev) {
   if (ret != sendBuffer.length) {
     destroyChar(&sendBuffer);
     printf("Send copy buffer fail\n");
-    exit(0);
+    _exit(1);
   }
 
   printf("Send copy buffer success\n");
-  exit(0);
+  destroyChar(&sendBuffer);
+  _exit(0);
 }
 
 // 切换至主机模式
@@ -1207,7 +1304,9 @@ static int doCMD(ProtocolCMD *cmd, CharP *reply) {
         ret = -2;
       } else {
         SlaveDev *slaveDev = &g_slaveDevs[index];
-        if (syncRDBToSlaver(slaveDev) != 0)
+        if (slaveDev->syncFd != g_CurrentSessionFd || slaveDev->state != 0)
+          ret = -2;
+        else if (syncRDBToSlaver(slaveDev) != 0)
           ret = -2;
       }
     }
@@ -1224,7 +1323,9 @@ static int doCMD(ProtocolCMD *cmd, CharP *reply) {
         ret = -2;
       } else {
         SlaveDev *slaveDev = &g_slaveDevs[index];
-        if (syncCopyBufferToSlaver(slaveDev) != 0) {
+        if (slaveDev->syncFd != g_CurrentSessionFd || slaveDev->state != 1)
+          ret = -2;
+        else if (syncCopyBufferToSlaver(slaveDev) != 0) {
           ret = -2;
         }
       }
@@ -1233,7 +1334,14 @@ static int doCMD(ProtocolCMD *cmd, CharP *reply) {
   case eCmdSyncHandshake: {
     // 从机请求握手
     if (_config.grade == eSlaver) {
-      ret = 0; // 从机不支持
+      ret = -1; // 从机不支持
+      break;
+    }
+    if (activeFullSyncCount() >= MAX_CONCURRENT_FULL_SYNCS) {
+      fprintf(stderr, "Full sync busy: %d requests active (limit %d)\n",
+              activeFullSyncCount(), MAX_CONCURRENT_FULL_SYNCS);
+      ret = -3;
+      break;
     }
     int key = getSlaveKey();
     SlaveDev *dev = getUsableSlaveDev();
@@ -1242,8 +1350,13 @@ static int doCMD(ProtocolCMD *cmd, CharP *reply) {
     } else {
       dev->devId = key;
       dev->state = 0;
+      dev->syncFd = g_CurrentSessionFd;
       // 字符串ip转int
-      getPeerAddr(g_CurrentSessionFd, &dev->ip, NULL);
+      if (getPeerAddr(g_CurrentSessionFd, &dev->ip, NULL) != 0) {
+        memset(dev, 0, sizeof(*dev));
+        ret = -1;
+        break;
+      }
 
       dev->port = atoi(cmd->key);
 
@@ -1295,8 +1408,7 @@ static int doCMD(ProtocolCMD *cmd, CharP *reply) {
       break;
     }
 
-    if (dev->state == 1)
-      copyBufferDestroy(&dev->copyBuffer);
+    copyBufferDestroy(&dev->copyBuffer);
     memset(dev, 0, sizeof(SlaveDev));
     ret = 0;
   } break;
@@ -1310,6 +1422,8 @@ static int doCMD(ProtocolCMD *cmd, CharP *reply) {
   }
 
   if (ret < 0) {
+    if (cmd->type == eCmdSyncHandshake && ret == -3)
+      return -3;
     return eOprError;
   }
 
@@ -1389,7 +1503,10 @@ static void buildReply(ProtocolCMD *cmd, Resp *reply, CharP *resMsg, int ret) {
 
       *resMsg = (CharP){};
     } else {
-      respSetError(reply, "ERR", "Failed to handshake");
+      if (ret == -3)
+        respSetError(reply, "BUSY", "Full sync limit reached");
+      else
+        respSetError(reply, "ERR", "Failed to handshake");
       printf("Failed to handshake:%d", ret);
     }
   } break;
@@ -1524,7 +1641,9 @@ static int init_kvengine(void) {
   // uds 格式/tmp/kvs_监听起始端口_随机字符.sock
   // 初始化uds 填充随机字符
   // 获取20个字节的随机字符，包含数字和大小写字母
-  srand((unsigned int)time(NULL));
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  srand((unsigned int)(ts.tv_sec ^ ts.tv_nsec));
   char randomStr[21] = {};
   const char charset[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
   for (int i = 0; i < 20; i++) {
@@ -1731,9 +1850,7 @@ static void initConfig(char *configFile) {
         _config.netMode = val;
       } else if (strcmp(key, "structure") == 0) {
         _config.structure = val;
-        // } else if (strcmp(key, "grade") == 0) {
-        //   _config.grade = val;
-        // } else if (strcmp(key, "kvdb") == 0) {
+      } else if (strcmp(key, "kvdb") == 0) {
         memset(_config.kvdb, 0, sizeof(kvdb));
         if (strcmp(value, "auto") == 0)
           _config.importSource = getKVDB(_config.kvdb);
@@ -1796,6 +1913,7 @@ int main(int argc, char *argv[]) {
 
   registerEventInputCB(kvsEventCB);
 #if (NETWORK_SELECT == NETWORK_REACTOR)
+  registerConnectionCloseCB(onConnectionClosed);
   reactor_start(port, msgInputCB); //
 #elif (NETWORK_SELECT == NETWORK_PROACTOR)
   ntyco_start(port, kvs_protocol);
