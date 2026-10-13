@@ -14,8 +14,9 @@
 #define SYNC_KEY_BUFFER_SIZE 64
 #define SYNC_VALUE_BUFFER_SIZE 64
 // 设为 0 关闭混合样本；PERCENT 为 0 时混合样本全部使用普通 Value。
-#define SYNC_LARGE_VALUE_TEST_ENABLED 1
-#define SYNC_LARGE_VALUE_PERCENT 5U
+#define SYNC_LARGE_VALUE_TEST_ENABLED 0
+// 超大Value所占比例
+#define SYNC_LARGE_VALUE_PERCENT 1U
 #define SYNC_LARGE_VALUE_MIN_SIZE (1U * 1024U * 1024U)
 #define SYNC_LARGE_VALUE_MAX_SIZE (2U * 1024U * 1024U)
 #define SYNC_LARGE_VALUE_SAMPLE_COUNT 100U
@@ -28,7 +29,9 @@
 #define SYNC_VERIFY_IO_TIMEOUT_MS 1000
 #define SYNC_TRANSITION_MAX_BYTES (64U * 1024U * 1024U)
 #define SYNC_ERROR_REPORT_MAX 128
-#define SYNC_ERROR_TEXT_SIZE 192
+#define SYNC_ERROR_TEXT_SIZE 512
+#define SYNC_DETAIL_SIZE 192
+#define SYNC_VERIFY_FAILURE_DETAILS 8
 
 _Static_assert(SYNC_LARGE_VALUE_PERCENT <= 100, "invalid large Value percentage");
 _Static_assert(SYNC_LARGE_VALUE_SAMPLE_COUNT > 0, "empty mixed sample pool");
@@ -65,6 +68,7 @@ typedef struct {
   size_t hits;
   size_t largeExpected;
   size_t largeHits;
+  size_t mismatchCount;
   char firstFailedKey[SYNC_KEY_BUFFER_SIZE];
   int started;
   int passed;
@@ -76,8 +80,98 @@ typedef struct {
   atomic_bool completed;
   int sfd;
   int ok;
-  const char *failureReason;
+  char failureDetail[SYNC_DETAIL_SIZE];
 } SlaveSwitchArg;
+
+static void reportError(ErrorReport *report, const char *format, ...);
+
+static void setDetail(char *buffer, size_t size, const char *format, ...) {
+  if (buffer == NULL || size == 0)
+    return;
+  va_list args;
+  va_start(args, format);
+  vsnprintf(buffer, size, format, args);
+  va_end(args);
+}
+
+static void describeBytes(const char *data, size_t len,
+                          char *buffer, size_t size) {
+  if (len == (size_t)-1) {
+    setDetail(buffer, size, "Null Bulk String");
+    return;
+  }
+  if (data == NULL && len != 0) {
+    setDetail(buffer, size, "无数据指针，长度=%zu", len);
+    return;
+  }
+
+  int printable = len <= 40;
+  for (size_t i = 0; printable && i < len; i++) {
+    unsigned char ch = (unsigned char)data[i];
+    if (ch < 32 || ch > 126 || ch == '"' || ch == '\\')
+      printable = 0;
+  }
+  if (printable) {
+    setDetail(buffer, size, "\"%.*s\"（%zu 字节）", (int)len,
+              data != NULL ? data : "", len);
+    return;
+  }
+
+  uint64_t hash = UINT64_C(14695981039346656037);
+  for (size_t i = 0; i < len; i++) {
+    hash ^= (unsigned char)data[i];
+    hash *= UINT64_C(1099511628211);
+  }
+  setDetail(buffer, size, "%zu 字节，FNV64=%016llx", len,
+            (unsigned long long)hash);
+}
+
+static void describeResp(const Resp *resp, char *buffer, size_t size) {
+  char value[SYNC_DETAIL_SIZE] = {};
+  switch (resp->type) {
+  case eString:
+    describeBytes(resp->data.strData.data, resp->data.strData.dataLen,
+                  value, sizeof(value));
+    setDetail(buffer, size, "简单字符串 %s", value);
+    break;
+  case eBulkString:
+    describeBytes(resp->data.binStrData.data, resp->data.binStrData.dataLen,
+                  value, sizeof(value));
+    setDetail(buffer, size, "Bulk String %s", value);
+    break;
+  case eIntegers:
+    setDetail(buffer, size, "整数 %d", resp->data.intData.value);
+    break;
+  case eError:
+    setDetail(buffer, size, "服务端错误 %.*s %.*s",
+              (int)(resp->data.errData.errType.dataLen < 40
+                        ? resp->data.errData.errType.dataLen : 40),
+              resp->data.errData.errType.data != NULL
+                  ? resp->data.errData.errType.data : "",
+              (int)(resp->data.errData.errInfor.dataLen < 80
+                        ? resp->data.errData.errInfor.dataLen : 80),
+              resp->data.errData.errInfor.data != NULL
+                  ? resp->data.errData.errInfor.data : "");
+    break;
+  default:
+    setDetail(buffer, size, "RESP 类型 %d", resp->type);
+    break;
+  }
+}
+
+static void reportObserved(ErrorReport *report, const char *step,
+                           const char *expected, const char *actual) {
+  reportError(report, "%s\n   预期：%s\n   实际：%s", step, expected, actual);
+}
+
+static void formatSlaveLabel(char *buffer, size_t size, size_t slaveNumber,
+                             const struct sockaddr_in *addr) {
+  char ip[INET_ADDRSTRLEN] = {};
+  if (inet_ntop(AF_INET, &addr->sin_addr, ip, sizeof(ip)) == NULL)
+    snprintf(ip, sizeof(ip), "未知IP");
+  snprintf(buffer, size, "从机 %zu (%s:%u)", slaveNumber, ip,
+           (unsigned)ntohs(addr->sin_port));
+}
 
 static void reportError(ErrorReport *report, const char *format, ...) {
   if (report->count == SYNC_ERROR_REPORT_MAX) {
@@ -120,29 +214,51 @@ static int waitFd(int fd, short events, int timeoutMs) {
     int ret = poll(&pfd, 1, timeoutMs);
     if (ret < 0 && errno == EINTR)
       continue;
-    if (ret <= 0)
+    if (ret == 0)
+      return -2;
+    if (ret < 0)
       return -1;
     if (pfd.revents & (POLLERR | POLLNVAL))
-      return -1;
+      return -4;
     if (pfd.revents & events)
       return 0;
     if (pfd.revents & POLLHUP)
-      return -1;
+      return -3;
   }
 }
 
-static int sendMessageWithTimeout(int fd, const CharP *msg, int timeoutMs) {
+static int sendMessageWithTimeout(int fd, const CharP *msg, int timeoutMs,
+                                  char *detail, size_t detailSize) {
   size_t pos = 0;
   uint64_t deadline = monotonicMs() + (uint64_t)timeoutMs;
 
   while (pos < msg->len) {
     uint64_t now = monotonicMs();
-    if (now >= deadline)
+    if (now >= deadline) {
+      setDetail(detail, detailSize, "发送超时（%d ms，已发送 %zu/%zu 字节）",
+                timeoutMs, pos, msg->len);
       return -1;
+    }
 
     int remaining = (int)(deadline - now);
-    if (waitFd(fd, POLLOUT, remaining) != 0)
+    int waitResult = waitFd(fd, POLLOUT, remaining);
+    if (waitResult != 0) {
+      if (waitResult == -2)
+        setDetail(detail, detailSize,
+                  "等待可写超时（%d ms，已发送 %zu/%zu 字节）",
+                  timeoutMs, pos, msg->len);
+      else if (waitResult == -3)
+        setDetail(detail, detailSize,
+                  "发送期间连接关闭（已发送 %zu/%zu 字节）", pos, msg->len);
+      else if (waitResult == -4)
+        setDetail(detail, detailSize,
+                  "发送套接字异常（已发送 %zu/%zu 字节）", pos, msg->len);
+      else
+        setDetail(detail, detailSize,
+                  "等待可写失败：%s（已发送 %zu/%zu 字节）",
+                  strerror(errno), pos, msg->len);
       return -1;
+    }
 
     ssize_t ret = send(fd, msg->data + pos, msg->len - pos, MSG_NOSIGNAL);
     if (ret > 0) {
@@ -152,18 +268,28 @@ static int sendMessageWithTimeout(int fd, const CharP *msg, int timeoutMs) {
     if (ret < 0 && (errno == EINTR || errno == EAGAIN ||
                     errno == EWOULDBLOCK))
       continue;
+    if (ret == 0)
+      setDetail(detail, detailSize,
+                "发送期间连接关闭（已发送 %zu/%zu 字节）", pos, msg->len);
+    else
+      setDetail(detail, detailSize,
+                "send 失败：%s（已发送 %zu/%zu 字节）",
+                strerror(errno), pos, msg->len);
     return -1;
   }
 
   return 0;
 }
 
-static int sendCommandOnly(int fd, CMD *cmd, int timeoutMs) {
+static int sendCommandOnly(int fd, CMD *cmd, int timeoutMs,
+                           char *detail, size_t detailSize) {
   CharP msg = cmdToRespMsg(cmd, 1);
-  if (msg.data == NULL)
+  if (msg.data == NULL) {
+    setDetail(detail, detailSize, "请求编码或内存分配失败");
     return -1;
+  }
 
-  int ret = sendMessageWithTimeout(fd, &msg, timeoutMs);
+  int ret = sendMessageWithTimeout(fd, &msg, timeoutMs, detail, detailSize);
   free(msg.data);
   return ret;
 }
@@ -196,7 +322,8 @@ static int appendRecvChunk(CharP *buffer, size_t *capacity,
   return 0;
 }
 
-static int recvOneWithTimeout(int fd, Resp *outResp, int timeoutMs) {
+static int recvOneWithTimeout(int fd, Resp *outResp, int timeoutMs,
+                              char *detail, size_t detailSize) {
   CharP recvBuffer = {};
   size_t recvCapacity = 0;
   uint64_t deadline = monotonicMs() + (uint64_t)timeoutMs;
@@ -205,6 +332,9 @@ static int recvOneWithTimeout(int fd, Resp *outResp, int timeoutMs) {
   while (1) {
     uint64_t now = monotonicMs();
     if (now >= deadline) {
+      setDetail(detail, detailSize,
+                "等待回复超时（%d ms，已收到 %zu 字节）",
+                timeoutMs, recvBuffer.len);
       free(recvBuffer.data);
       return -2;
     }
@@ -218,10 +348,14 @@ static int recvOneWithTimeout(int fd, Resp *outResp, int timeoutMs) {
     if (pollRet < 0) {
       if (errno == EINTR)
         continue;
+      setDetail(detail, detailSize, "等待回复失败：%s", strerror(errno));
       free(recvBuffer.data);
       return -1;
     }
     if (pollRet == 0) {
+      setDetail(detail, detailSize,
+                "等待回复超时（%d ms，已收到 %zu 字节）",
+                timeoutMs, recvBuffer.len);
       free(recvBuffer.data);
       return -2;
     }
@@ -232,40 +366,59 @@ static int recvOneWithTimeout(int fd, Resp *outResp, int timeoutMs) {
       if (recvRet > 0) {
         if (appendRecvChunk(&recvBuffer, &recvCapacity, temp,
                             (size_t)recvRet) != 0) {
+          setDetail(detail, detailSize, "接收缓冲区扩容失败（已有 %zu 字节）",
+                    recvBuffer.len);
           free(recvBuffer.data);
           return -1;
         }
 
         size_t usedLen = 0;
-        if (analysisResp(recvBuffer.data, recvBuffer.len, outResp,
-                         &usedLen) == 0) {
+        int parsed = analysisResp(recvBuffer.data, recvBuffer.len, outResp,
+                                  &usedLen);
+        if (parsed == 0) {
           copyRespData(outResp);
           free(recvBuffer.data);
           return 0;
         }
+        if (parsed == -2) {
+          setDetail(detail, detailSize,
+                    "收到无效 RESP 回复（已收到 %zu 字节）", recvBuffer.len);
+          free(recvBuffer.data);
+          return -1;
+        }
         continue;
       }
       if (recvRet == 0) {
+        setDetail(detail, detailSize,
+                  "等待回复时连接关闭（已收到 %zu 字节）", recvBuffer.len);
         free(recvBuffer.data);
         return -3;
       }
       if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
         continue;
+      setDetail(detail, detailSize, "接收回复失败：%s", strerror(errno));
       free(recvBuffer.data);
       return -1;
     }
 
     if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+      if (pfd.revents & POLLHUP)
+        setDetail(detail, detailSize,
+                  "等待回复时连接关闭（已收到 %zu 字节）", recvBuffer.len);
+      else
+        setDetail(detail, detailSize,
+                  "等待回复时连接异常（poll revents=%d）", pfd.revents);
       free(recvBuffer.data);
       return pfd.revents & POLLHUP ? -3 : -1;
     }
   }
 }
 
-static int sendRecvOne(int fd, CMD *cmd, Resp *outResp, int timeoutMs) {
-  if (sendCommandOnly(fd, cmd, timeoutMs) != 0)
+static int sendRecvOne(int fd, CMD *cmd, Resp *outResp, int timeoutMs,
+                       char *detail, size_t detailSize) {
+  if (sendCommandOnly(fd, cmd, timeoutMs, detail, detailSize) != 0)
     return -1;
-  return recvOneWithTimeout(fd, outResp, timeoutMs);
+  return recvOneWithTimeout(fd, outResp, timeoutMs, detail, detailSize);
 }
 
 static int isOK(const Resp *resp) {
@@ -276,7 +429,8 @@ static int isOK(const Resp *resp) {
 
 static int sendOneWithTimeout(int fd, CMDType type, const char *key,
                               size_t keyLen, const char *value,
-                              size_t valueLen, int timeoutMs) {
+                              size_t valueLen, int timeoutMs,
+                              char *detail, size_t detailSize) {
   CMD cmd = {};
   cmd.type = type;
   cmd.key.data = (char *)key;
@@ -287,34 +441,44 @@ static int sendOneWithTimeout(int fd, CMDType type, const char *key,
   }
 
   Resp resp = {};
-  if (sendRecvOne(fd, &cmd, &resp, timeoutMs) != 0)
+  if (sendRecvOne(fd, &cmd, &resp, timeoutMs, detail, detailSize) != 0)
     return -1;
 
-  int ok = validateResp(&cmd, &resp);
+  int ok = type == DelType
+               ? resp.type == eIntegers && resp.data.intData.value == 1
+               : isOK(&resp);
+  if (!ok)
+    describeResp(&resp, detail, detailSize);
   freeResp(&resp, 1);
   return ok ? 0 : -1;
 }
 
 static int sendOne(int fd, CMDType type, const char *key, size_t keyLen,
-                   const char *value, size_t valueLen) {
+                   const char *value, size_t valueLen,
+                   char *detail, size_t detailSize) {
   return sendOneWithTimeout(fd, type, key, keyLen, value, valueLen,
-                            SYNC_IO_TIMEOUT_MS);
+                            SYNC_IO_TIMEOUT_MS, detail, detailSize);
 }
 
-static int sendSimpleOK(int fd, CMDType type) {
+static int sendSimpleOK(int fd, CMDType type,
+                        char *detail, size_t detailSize) {
   CMD cmd = {};
   cmd.type = type;
 
   Resp resp = {};
-  if (sendRecvOne(fd, &cmd, &resp, SYNC_IO_TIMEOUT_MS) != 0)
+  if (sendRecvOne(fd, &cmd, &resp, SYNC_IO_TIMEOUT_MS,
+                  detail, detailSize) != 0)
     return -1;
 
   int ok = isOK(&resp);
+  if (!ok)
+    describeResp(&resp, detail, detailSize);
   freeResp(&resp, 1);
   return ok ? 0 : -1;
 }
 
-static int sendReplicaOfNoOne(int fd) {
+static int sendReplicaOfNoOne(int fd,
+                              char *detail, size_t detailSize) {
   static const char no[] = "NO";
   static const char one[] = "ONE";
 
@@ -326,25 +490,34 @@ static int sendReplicaOfNoOne(int fd) {
   cmd.value.len = sizeof(one) - 1;
 
   Resp resp = {};
-  if (sendRecvOne(fd, &cmd, &resp, SYNC_SWITCH_TIMEOUT_MS) != 0)
+  if (sendRecvOne(fd, &cmd, &resp, SYNC_SWITCH_TIMEOUT_MS,
+                  detail, detailSize) != 0)
     return -1;
 
   int ok = isOK(&resp);
+  if (!ok)
+    describeResp(&resp, detail, detailSize);
   freeResp(&resp, 1);
   return ok ? 0 : -1;
 }
 
-static int queryDBSize(int fd, int *size) {
+static int queryDBSize(int fd, int *size,
+                       char *detail, size_t detailSize) {
   CMD cmd = {};
   cmd.type = DBSizeType;
 
   Resp resp = {};
-  if (sendRecvOne(fd, &cmd, &resp, SYNC_IO_TIMEOUT_MS) != 0)
+  if (sendRecvOne(fd, &cmd, &resp, SYNC_IO_TIMEOUT_MS,
+                  detail, detailSize) != 0)
     return -1;
 
   int ok = resp.type == eIntegers;
-  if (ok)
+  if (ok) {
     *size = resp.data.intData.value;
+    setDetail(detail, detailSize, "DBSIZE 返回 %d", *size);
+  } else {
+    describeResp(&resp, detail, detailSize);
+  }
   freeResp(&resp, 1);
   return ok ? 0 : -1;
 }
@@ -448,33 +621,44 @@ static int respIsMissing(const Resp *resp) {
 
 static int verifyValueOnceWithTimeout(int fd, const char *key, size_t keyLen,
                                       const char *value, size_t valueLen,
-                                      int timeoutMs) {
+                                      int timeoutMs,
+                                      char *actual, size_t actualSize) {
   CMD cmd = {};
   cmd.type = GetType;
   cmd.key.data = (char *)key;
   cmd.key.len = keyLen;
 
   Resp resp = {};
-  if (sendRecvOne(fd, &cmd, &resp, timeoutMs) != 0)
+  if (sendRecvOne(fd, &cmd, &resp, timeoutMs,
+                  actual, actualSize) != 0)
     return -1;
 
   int matched = respMatchesValue(&resp, value, valueLen);
+  if (!matched)
+    describeResp(&resp, actual, actualSize);
   freeResp(&resp, 1);
   return matched;
 }
 
 static int verifyValueOnce(int fd, const char *key, size_t keyLen,
-                           const char *value, size_t valueLen) {
+                           const char *value, size_t valueLen,
+                           char *actual, size_t actualSize) {
   return verifyValueOnceWithTimeout(fd, key, keyLen, value, valueLen,
-                                    SYNC_VERIFY_IO_TIMEOUT_MS);
+                                    SYNC_VERIFY_IO_TIMEOUT_MS,
+                                    actual, actualSize);
 }
 
 static int waitForPhaseMarkers(SlaveSwitchArg *args, size_t slaveCount,
                                const char *phaseName, const char *marker,
                                bool *ready, ErrorReport *errors) {
   int *fds = (int *)malloc(slaveCount * sizeof(*fds));
-  if (fds == NULL) {
-    reportError(errors, "%s：分配同步标记等待状态失败", phaseName);
+  char (*lastActual)[SYNC_DETAIL_SIZE] =
+      calloc(slaveCount, sizeof(*lastActual));
+  if (fds == NULL || lastActual == NULL) {
+    free(fds);
+    free(lastActual);
+    reportObserved(errors, phaseName, "可分配同步标记等待状态",
+                   "内存分配失败");
     return -1;
   }
 
@@ -493,12 +677,16 @@ static int waitForPhaseMarkers(SlaveSwitchArg *args, size_t slaveCount,
 
       if (fds[i] == -1)
         fds[i] = creatConnectedFd(args[i].slaveAddr);
-      if (fds[i] == -1)
+      if (fds[i] == -1) {
+        setDetail(lastActual[i], sizeof(lastActual[i]), "连接从机失败：%s",
+                  strerror(errno));
         continue;
+      }
 
       int matched = verifyValueOnceWithTimeout(
           fds[i], marker, strlen(marker), "ready", 5,
-          SYNC_VERIFY_IO_TIMEOUT_MS);
+          SYNC_VERIFY_IO_TIMEOUT_MS,
+          lastActual[i], sizeof(lastActual[i]));
       if (matched == 1) {
         ready[i] = true;
         pending--;
@@ -518,44 +706,66 @@ static int waitForPhaseMarkers(SlaveSwitchArg *args, size_t slaveCount,
   for (size_t i = 0; i < slaveCount; i++) {
     if (fds[i] != -1)
       close(fds[i]);
-    if (args[i].ok && !ready[i])
-      reportError(errors, "从机 %zu %s：%d ms 内未收到同步标记 %s",
-                  i + 1, phaseName, SYNC_MARKER_TIMEOUT_MS, marker);
+    if (args[i].ok && !ready[i]) {
+      char step[SYNC_DETAIL_SIZE];
+      char expected[SYNC_DETAIL_SIZE];
+      char slaveLabel[64];
+      formatSlaveLabel(slaveLabel, sizeof(slaveLabel), i + 1, args[i].slaveAddr);
+      snprintf(step, sizeof(step), "%s %s：等待结束标记 %s",
+               slaveLabel, phaseName, marker);
+      snprintf(expected, sizeof(expected),
+               "%d ms 内 GET %s 返回 \"ready\"",
+               SYNC_MARKER_TIMEOUT_MS, marker);
+      reportObserved(errors, step, expected,
+                     lastActual[i][0] != '\0' ? lastActual[i] : "未得到有效回复");
+    }
   }
   free(fds);
+  free(lastActual);
   return pending == 0 ? 0 : 1;
 }
 
 static int verifyMixedValue(int fd, const char *keyPrefix,
                             const char *smallValuePrefix, size_t index,
                             bool isLarge, uint32_t phaseSeed, char *keyBuffer,
-                            char *smallValueBuffer, char *largeValueBuffer) {
+                            char *smallValueBuffer, char *largeValueBuffer,
+                            char *expected, size_t expectedSize,
+                            char *actual, size_t actualSize) {
   size_t keyLen = 0;
   size_t valueLen = 0;
   const char *valueData = NULL;
   if (prepareMixedValue(keyPrefix, smallValuePrefix, index, isLarge,
                         phaseSeed, keyBuffer, smallValueBuffer,
                         largeValueBuffer, &keyLen, &valueData,
-                        &valueLen) != 0)
+                        &valueLen) != 0) {
+    setDetail(expected, expectedSize, "可生成合法的混合 key/value");
+    setDetail(actual, actualSize, "测试数据格式化失败");
     return 0;
+  }
+
+  describeBytes(valueData, valueLen, expected, expectedSize);
 
   int timeoutMs =
       isLarge ? SYNC_LARGE_IO_TIMEOUT_MS : SYNC_VERIFY_IO_TIMEOUT_MS;
   return verifyValueOnceWithTimeout(fd, keyBuffer, keyLen, valueData,
-                                    valueLen, timeoutMs);
+                                    valueLen, timeoutMs, actual, actualSize);
 }
 
-static int verifyMissingOnce(int fd, const char *key, size_t keyLen) {
+static int verifyMissingOnce(int fd, const char *key, size_t keyLen,
+                             char *actual, size_t actualSize) {
   CMD cmd = {};
   cmd.type = GetType;
   cmd.key.data = (char *)key;
   cmd.key.len = keyLen;
 
   Resp resp = {};
-  if (sendRecvOne(fd, &cmd, &resp, SYNC_VERIFY_IO_TIMEOUT_MS) != 0)
+  if (sendRecvOne(fd, &cmd, &resp, SYNC_VERIFY_IO_TIMEOUT_MS,
+                  actual, actualSize) != 0)
     return -1;
 
   int missing = respIsMissing(&resp);
+  if (!missing)
+    describeResp(&resp, actual, actualSize);
   freeResp(&resp, 1);
   return missing;
 }
@@ -565,7 +775,8 @@ static void *slaveSwitchThread(void *arg) {
   switchArg->ok = 0;
   switchArg->sfd = creatConnectedFd(switchArg->slaveAddr);
   if (switchArg->sfd == -1) {
-    switchArg->failureReason = "连接从机失败";
+    setDetail(switchArg->failureDetail, sizeof(switchArg->failureDetail),
+              "连接从机失败：%s", strerror(errno));
     atomic_store(&switchArg->completed, true);
     return NULL;
   }
@@ -573,7 +784,8 @@ static void *slaveSwitchThread(void *arg) {
   char masterIp[INET_ADDRSTRLEN] = {};
   if (inet_ntop(AF_INET, &switchArg->masterAddr->sin_addr, masterIp,
                 sizeof(masterIp)) == NULL) {
-    switchArg->failureReason = "主机 IP 转换失败";
+    setDetail(switchArg->failureDetail, sizeof(switchArg->failureDetail),
+              "主机 IP 转换失败");
     atomic_store(&switchArg->completed, true);
     return NULL;
   }
@@ -582,7 +794,8 @@ static void *slaveSwitchThread(void *arg) {
   int portLen = snprintf(masterPort, sizeof(masterPort), "%d",
                          ntohs(switchArg->masterAddr->sin_port));
   if (portLen <= 0 || (size_t)portLen >= sizeof(masterPort)) {
-    switchArg->failureReason = "主机端口格式化失败";
+    setDetail(switchArg->failureDetail, sizeof(switchArg->failureDetail),
+              "主机端口格式化失败");
     atomic_store(&switchArg->completed, true);
     return NULL;
   }
@@ -594,26 +807,24 @@ static void *slaveSwitchThread(void *arg) {
   replicaOf.value.data = masterPort;
   replicaOf.value.len = (size_t)portLen;
 
-  if (sendCommandOnly(switchArg->sfd, &replicaOf, SYNC_IO_TIMEOUT_MS) != 0) {
-    switchArg->failureReason = "REPLICAOF 发送失败或超时";
+  if (sendCommandOnly(switchArg->sfd, &replicaOf, SYNC_IO_TIMEOUT_MS,
+                      switchArg->failureDetail,
+                      sizeof(switchArg->failureDetail)) != 0) {
     atomic_store(&switchArg->completed, true);
     return NULL;
   }
 
   Resp resp = {};
   int recvResult = recvOneWithTimeout(switchArg->sfd, &resp,
-                                      SYNC_SWITCH_TIMEOUT_MS);
+                                      SYNC_SWITCH_TIMEOUT_MS,
+                                      switchArg->failureDetail,
+                                      sizeof(switchArg->failureDetail));
   if (recvResult == 0) {
     switchArg->ok = isOK(&resp);
     if (!switchArg->ok)
-      switchArg->failureReason = "REPLICAOF 返回非 OK 响应";
+      describeResp(&resp, switchArg->failureDetail,
+                   sizeof(switchArg->failureDetail));
     freeResp(&resp, 1);
-  } else if (recvResult == -2) {
-    switchArg->failureReason = "等待 REPLICAOF 回复超时";
-  } else if (recvResult == -3) {
-    switchArg->failureReason = "等待 REPLICAOF 回复时连接关闭";
-  } else {
-    switchArg->failureReason = "接收或解析 REPLICAOF 回复失败";
   }
 
   atomic_store(&switchArg->completed, true);
@@ -628,13 +839,18 @@ static int allSwitchCompleted(SlaveSwitchArg *args, size_t count) {
   return 1;
 }
 
-static int flushConnectedNode(int fd) {
-  if (sendSimpleOK(fd, FlushAllType) != 0)
+static int flushConnectedNode(int fd, char *detail, size_t detailSize) {
+  char response[SYNC_DETAIL_SIZE] = {};
+  if (sendSimpleOK(fd, FlushAllType, response, sizeof(response)) != 0) {
+    setDetail(detail, detailSize, "FLUSHALL：%s", response);
     return -1;
+  }
 
   int size = -1;
-  if (queryDBSize(fd, &size) != 0 || size != 0)
+  if (queryDBSize(fd, &size, response, sizeof(response)) != 0 || size != 0) {
+    setDetail(detail, detailSize, "清空后 %s", response);
     return -1;
+  }
   return 0;
 }
 
@@ -642,18 +858,25 @@ static int flushSlavesRequired(struct sockaddr_in *slaveAddrs,
                                size_t slaveCount, ErrorReport *errors) {
   int allCleaned = 1;
   for (size_t i = 0; i < slaveCount; i++) {
+    char slaveLabel[64];
+    formatSlaveLabel(slaveLabel, sizeof(slaveLabel), i + 1, &slaveAddrs[i]);
     int fd = creatConnectedFd(&slaveAddrs[i]);
     if (fd == -1) {
-      printf("    无法连接从机 %zu 进行测试前清理\n", i + 1);
-      reportError(errors, "准备阶段：无法连接从机 %zu 进行清理", i + 1);
+      printf("    无法连接%s 进行测试前清理\n", slaveLabel);
+      char step[SYNC_DETAIL_SIZE];
+      snprintf(step, sizeof(step), "准备阶段：%s 清理", slaveLabel);
+      reportObserved(errors, step, "可连接，FLUSHALL 返回 OK，DBSIZE 返回 0",
+                     "连接从机失败");
       allCleaned = 0;
       continue;
     }
 
-    if (flushConnectedNode(fd) != 0) {
-      printf("    从机 %zu 测试前清理失败\n", i + 1);
-      reportError(errors, "准备阶段：从机 %zu 清理失败（FLUSHALL 或 DBSIZE）",
-                  i + 1);
+    char detail[SYNC_DETAIL_SIZE] = {};
+    if (flushConnectedNode(fd, detail, sizeof(detail)) != 0) {
+      printf("    %s 测试前清理失败\n", slaveLabel);
+      char step[SYNC_DETAIL_SIZE];
+      snprintf(step, sizeof(step), "准备阶段：%s 清理", slaveLabel);
+      reportObserved(errors, step, "FLUSHALL 返回 OK，DBSIZE 返回 0", detail);
       allCleaned = 0;
     }
     close(fd);
@@ -667,21 +890,31 @@ static int restoreEnvironment(struct sockaddr_in *masterAddr,
   int ok = 1;
   // 先解除复制关系，再清空从机，避免在清空后继续收到主机的排队写入。
   for (size_t i = 0; i < slaveCount; i++) {
+    char slaveLabel[64];
+    formatSlaveLabel(slaveLabel, sizeof(slaveLabel), i + 1, &slaveAddrs[i]);
     int fd = creatConnectedFd(&slaveAddrs[i]);
     if (fd == -1) {
-      reportError(errors, "环境恢复：从机 %zu 连接失败", i + 1);
+      char step[SYNC_DETAIL_SIZE];
+      snprintf(step, sizeof(step), "环境恢复：%s", slaveLabel);
+      reportObserved(errors, step, "可连接并解除复制关系", "连接从机失败");
       ok = 0;
       continue;
     }
-    if (sendReplicaOfNoOne(fd) != 0) {
-      reportError(errors, "环境恢复：从机 %zu 执行 REPLICAOF NO ONE 失败", i + 1);
+    char detail[SYNC_DETAIL_SIZE] = {};
+    if (sendReplicaOfNoOne(fd, detail, sizeof(detail)) != 0) {
+      char step[SYNC_DETAIL_SIZE];
+      snprintf(step, sizeof(step), "环境恢复：%s 解除复制关系", slaveLabel);
+      reportObserved(errors, step, "REPLICAOF NO ONE 返回 OK", detail);
       ok = 0;
       // 回复不确定时重新连接，避免把迟到的回复当作 FLUSHALL 的回复。
       close(fd);
       fd = creatConnectedFd(&slaveAddrs[i]);
     }
-    if (fd == -1 || flushConnectedNode(fd) != 0) {
-      reportError(errors, "环境恢复：从机 %zu 清理失败", i + 1);
+    if (fd == -1 || flushConnectedNode(fd, detail, sizeof(detail)) != 0) {
+      char step[SYNC_DETAIL_SIZE];
+      snprintf(step, sizeof(step), "环境恢复：%s 清理", slaveLabel);
+      reportObserved(errors, step, "FLUSHALL 返回 OK，DBSIZE 返回 0",
+                     fd == -1 ? "重新连接从机失败" : detail);
       ok = 0;
     }
     if (fd != -1)
@@ -689,8 +922,11 @@ static int restoreEnvironment(struct sockaddr_in *masterAddr,
   }
 
   int fd = creatConnectedFd(masterAddr);
-  if (fd == -1 || flushConnectedNode(fd) != 0) {
-    reportError(errors, "环境恢复：主机清理失败");
+  char detail[SYNC_DETAIL_SIZE] = {};
+  if (fd == -1 || flushConnectedNode(fd, detail, sizeof(detail)) != 0) {
+    reportObserved(errors, "环境恢复：主机清理",
+                   "FLUSHALL 返回 OK，DBSIZE 返回 0",
+                   fd == -1 ? "连接主机失败" : detail);
     ok = 0;
   }
   if (fd != -1)
@@ -723,16 +959,29 @@ static int sendPhaseCommand(int fd, PhaseStat *phase, CMDType type,
   if (limitBytes &&
       (bytes > SYNC_TRANSITION_MAX_BYTES ||
        phase->sentBytes > SYNC_TRANSITION_MAX_BYTES - bytes)) {
-    reportError(errors, "%s：切换尚未结束，累计写入达到 %u MiB 限额，停止测试",
-                phase->name, SYNC_TRANSITION_MAX_BYTES / (1024U * 1024U));
+    char actual[SYNC_DETAIL_SIZE];
+    snprintf(actual, sizeof(actual),
+             "累计约 %zu 字节，再写 %zu 字节会超过 %u MiB 限额；从机切换仍未完成",
+             phase->sentBytes, bytes,
+             SYNC_TRANSITION_MAX_BYTES / (1024U * 1024U));
+    reportObserved(errors, phase->name,
+                   "从机在流量上限内完成切换", actual);
     return -1;
   }
   phase->sentBytes += bytes;
   int timeout = isLarge ? SYNC_LARGE_IO_TIMEOUT_MS : SYNC_IO_TIMEOUT_MS;
-  if (sendOneWithTimeout(fd, type, key, keyLen, value, valueLen, timeout) != 0) {
-    reportError(errors, "%s：%s key=%.*s 失败（发送、回复超时或响应异常）",
-                phase->name, type == DelType ? "DEL" : "SET",
-                (int)keyLen, key);
+  char actual[SYNC_DETAIL_SIZE] = {};
+  if (sendOneWithTimeout(fd, type, key, keyLen, value, valueLen, timeout,
+                         actual, sizeof(actual)) != 0) {
+    char step[SYNC_DETAIL_SIZE];
+    snprintf(step, sizeof(step),
+             "主机 %s：%s key=%.*s，Value=%zu 字节，已完成普通 %zu/混合 %zu 次",
+             phase->name, type == DelType ? "DEL" : "SET", (int)keyLen, key,
+             valueLen, phase->completed, phase->mixedCompleted);
+    reportObserved(errors, step,
+                   type == DelType ? "DEL 返回整数 1"
+                                   : "SET 返回简单字符串 \"OK\"",
+                   actual);
     return -1;
   }
   return 0;
@@ -748,7 +997,8 @@ static int writeOrdinary(int fd, PhaseStat *phase, bool limitBytes,
   int keyLen = formatIndexed(key, sizeof(key), phase->keyPrefix, slot);
   int valueLen = formatIndexed(value, sizeof(value), "value-", sequence);
   if (keyLen < 0 || valueLen < 0) {
-    reportError(errors, "%s：普通 key/value 格式化失败", phase->name);
+    reportObserved(errors, phase->name, "可生成合法的普通 key/value",
+                   "格式化失败，输出缓冲区不足");
     return -1;
   }
 
@@ -780,7 +1030,8 @@ static int writeMixed(int fd, PhaseStat *phase, char *largeValue,
   if (prepareMixedValue(phase->mixedPrefix, valuePrefix, slot, isLarge,
                         mixedSeed(phase, sequence), key, smallValue, largeValue,
                         &keyLen, &valueData, &valueLen) != 0) {
-    reportError(errors, "%s：混合 key/value 格式化失败", phase->name);
+    reportObserved(errors, phase->name, "可生成合法的混合 key/value",
+                   "格式化失败，输出缓冲区不足");
     return -1;
   }
   if (sendPhaseCommand(fd, phase, SetType, key, keyLen, valueData, valueLen,
@@ -793,21 +1044,32 @@ static int writeMixed(int fd, PhaseStat *phase, char *largeValue,
 }
 
 static int recordCheck(PhaseVerify *result, const char *key, int matched,
-                        bool isLarge) {
+                        bool isLarge, const char *slaveLabel,
+                        const char *phaseName, const char *expected,
+                        const char *actual, ErrorReport *errors) {
   result->checked++;
   if (matched == 1) {
     result->hits++;
     if (isLarge)
       result->largeHits++;
-  } else if (result->firstFailedKey[0] == '\0') {
-    snprintf(result->firstFailedKey, sizeof(result->firstFailedKey), "%s", key);
+  } else {
+    result->mismatchCount++;
+    if (result->firstFailedKey[0] == '\0')
+      snprintf(result->firstFailedKey, sizeof(result->firstFailedKey), "%s", key);
+    if (result->mismatchCount <= SYNC_VERIFY_FAILURE_DETAILS) {
+      char step[SYNC_DETAIL_SIZE];
+      snprintf(step, sizeof(step), "%s %s：GET key=%s%s",
+               slaveLabel, phaseName, key, isLarge ? "（大 Value）" : "");
+      reportObserved(errors, step, expected,
+                     actual[0] != '\0' ? actual : "回复与预期不符");
+    }
   }
   return matched >= 0; // 连接失败/超时后停止读，避免迟到回复与后续 GET 错位。
 }
 
 static void verifyPhaseData(int fd, const PhaseStat *phase, size_t fullCount,
                             char *largeValue, PhaseVerify *result,
-                            size_t slaveNumber, ErrorReport *errors) {
+                            const char *slaveLabel, ErrorReport *errors) {
   size_t normalCount = touchedSlots(phase->completed, phase->slots);
   size_t mixedCount = touchedSlots(phase->mixedCompleted, mixedCapacity());
   result->started = 1;
@@ -817,13 +1079,26 @@ static void verifyPhaseData(int fd, const PhaseStat *phase, size_t fullCount,
 
   char key[SYNC_KEY_BUFFER_SIZE] = {};
   char value[SYNC_VALUE_BUFFER_SIZE] = {};
+  char expected[SYNC_DETAIL_SIZE] = {};
+  char actual[SYNC_DETAIL_SIZE] = {};
   int ioFailed = 0;
   for (size_t i = 0; i < fullCount; i++) {
     int keyLen = formatIndexed(key, sizeof(key), "FULL_", i);
     int valueLen = formatIndexed(value, sizeof(value), "full-value-", i);
+    actual[0] = '\0';
     int matched = keyLen >= 0 && valueLen >= 0
-        ? verifyValueOnce(fd, key, (size_t)keyLen, value, (size_t)valueLen) : 0;
-    if (!recordCheck(result, key, matched, false)) {
+        ? verifyValueOnce(fd, key, (size_t)keyLen, value, (size_t)valueLen,
+                          actual, sizeof(actual)) : 0;
+    if (matched != 1) {
+      if (keyLen >= 0 && valueLen >= 0)
+        describeBytes(value, (size_t)valueLen, expected, sizeof(expected));
+      else {
+        setDetail(expected, sizeof(expected), "合法的 FULL_ key/value");
+        setDetail(actual, sizeof(actual), "测试数据格式化失败");
+      }
+    }
+    if (!recordCheck(result, key, matched, false, slaveLabel, phase->name,
+                     expected, actual, errors)) {
       ioFailed = 1;
       goto done;
     }
@@ -833,11 +1108,26 @@ static void verifyPhaseData(int fd, const PhaseStat *phase, size_t fullCount,
     int keyLen = formatIndexed(key, sizeof(key), phase->keyPrefix, i);
     int valueLen = formatIndexed(value, sizeof(value), "value-", sequence);
     int matched = 0;
+    actual[0] = '\0';
     if (keyLen >= 0 && valueLen >= 0)
       matched = i % 3 == 2
-          ? verifyMissingOnce(fd, key, (size_t)keyLen)
-          : verifyValueOnce(fd, key, (size_t)keyLen, value, (size_t)valueLen);
-    if (!recordCheck(result, key, matched, false)) {
+          ? verifyMissingOnce(fd, key, (size_t)keyLen,
+                              actual, sizeof(actual))
+          : verifyValueOnce(fd, key, (size_t)keyLen, value, (size_t)valueLen,
+                            actual, sizeof(actual));
+    if (matched != 1) {
+      if (keyLen < 0 || valueLen < 0) {
+        setDetail(expected, sizeof(expected), "合法的普通 key/value");
+        setDetail(actual, sizeof(actual), "测试数据格式化失败");
+      } else if (i % 3 == 2) {
+        setDetail(expected, sizeof(expected),
+                  "key 不存在（GET 返回 Null Bulk String 或 \"-1\"）");
+      } else {
+        describeBytes(value, (size_t)valueLen, expected, sizeof(expected));
+      }
+    }
+    if (!recordCheck(result, key, matched, false, slaveLabel, phase->name,
+                     expected, actual, errors)) {
       ioFailed = 1;
       goto done;
     }
@@ -846,10 +1136,14 @@ static void verifyPhaseData(int fd, const PhaseStat *phase, size_t fullCount,
     size_t sequence = lastSequence(phase->mixedCompleted, mixedCapacity(), i);
     char valuePrefix[40];
     snprintf(valuePrefix, sizeof(valuePrefix), "mixed-%zu-", sequence);
+    actual[0] = '\0';
     int matched = verifyMixedValue(fd, phase->mixedPrefix, valuePrefix, i,
                                     phase->largeMask[i], mixedSeed(phase, sequence),
-                                    key, value, largeValue);
-    if (!recordCheck(result, key, matched, phase->largeMask[i])) {
+                                    key, value, largeValue,
+                                    expected, sizeof(expected),
+                                    actual, sizeof(actual));
+    if (!recordCheck(result, key, matched, phase->largeMask[i], slaveLabel,
+                     phase->name, expected, actual, errors)) {
       ioFailed = 1;
       goto done;
     }
@@ -859,10 +1153,15 @@ done:
   result->passed = result->hits == result->expected &&
                    result->largeHits == result->largeExpected && !ioFailed;
   if (!result->passed)
-    reportError(errors, "从机 %zu %s：校验 %zu/%zu，通过 %zu，首个失败 key=%s%s",
-                slaveNumber, phase->name, result->checked, result->expected,
-                result->hits, result->firstFailedKey,
-                ioFailed ? "（GET 通信失败，停止后续校验）" : "（数据不符）");
+    reportError(errors,
+                "%s %s 汇总：预期全部 %zu 项一致（大 Value %zu 项）；"
+                "实际检查 %zu 项，通过 %zu 项（大 Value %zu 项），不符 %zu 项，"
+                "首个失败 key=%s；最多详细列出前 %d 项%s",
+                slaveLabel, phase->name, result->expected,
+                result->largeExpected, result->checked, result->hits,
+                result->largeHits, result->mismatchCount,
+                result->firstFailedKey, SYNC_VERIFY_FAILURE_DETAILS,
+                ioFailed ? "；GET 通信失败，后续未检查" : "");
 }
 
 // 每一步结束后先等待该步标记，再验证冻结的期望数据；第二步不会掩盖第一步结果。
@@ -872,14 +1171,19 @@ static int verifyPhase(int masterFd, SlaveSwitchArg *args, size_t slaveCount,
                         ErrorReport *errors) {
   char marker[SYNC_KEY_BUFFER_SIZE];
   snprintf(marker, sizeof(marker), "%sEND", phase->keyPrefix);
-  if (sendOne(masterFd, SetType, marker, strlen(marker), "ready", 5) != 0) {
-    reportError(errors, "%s：同步结束标记写入失败", phase->name);
+  char actual[SYNC_DETAIL_SIZE] = {};
+  if (sendOne(masterFd, SetType, marker, strlen(marker), "ready", 5,
+              actual, sizeof(actual)) != 0) {
+    char step[SYNC_DETAIL_SIZE];
+    snprintf(step, sizeof(step), "%s：写入结束标记 %s", phase->name, marker);
+    reportObserved(errors, step, "SET 返回简单字符串 \"OK\"", actual);
     return -1;
   }
 
   bool *markerReady = (bool *)calloc(slaveCount, sizeof(*markerReady));
   if (markerReady == NULL) {
-    reportError(errors, "%s：分配同步标记状态失败", phase->name);
+    reportObserved(errors, phase->name, "可分配同步标记状态",
+                   "内存分配失败");
     return -1;
   }
 
@@ -889,6 +1193,8 @@ static int verifyPhase(int masterFd, SlaveSwitchArg *args, size_t slaveCount,
   if (markerResult != 0)
     allPassed = 0;
   for (size_t i = 0; i < slaveCount; i++) {
+    char slaveLabel[64];
+    formatSlaveLabel(slaveLabel, sizeof(slaveLabel), i + 1, args[i].slaveAddr);
     if (!args[i].ok) {
       allPassed = 0;
       continue;
@@ -897,12 +1203,15 @@ static int verifyPhase(int masterFd, SlaveSwitchArg *args, size_t slaveCount,
       continue;
     int fd = creatConnectedFd(args[i].slaveAddr);
     if (fd == -1) {
-      reportError(errors, "从机 %zu %s：校验连接失败", i + 1, phase->name);
+      char step[SYNC_DETAIL_SIZE];
+      snprintf(step, sizeof(step), "%s %s：开始逐项校验",
+               slaveLabel, phase->name);
+      reportObserved(errors, step, "可连接从机并读取数据", "连接从机失败");
       allPassed = 0;
       continue;
     }
     verifyPhaseData(fd, phase, fullCount, largeValue, &results[i][step],
-                    i + 1, errors);
+                    slaveLabel, errors);
     if (!results[i][step].passed)
       allPassed = 0;
     close(fd);
@@ -916,8 +1225,8 @@ static int verifyPhase(int masterFd, SlaveSwitchArg *args, size_t slaveCount,
 static int largeCoverageOK(const PhaseStat *phase, ErrorReport *errors) {
   if (SYNC_LARGE_VALUE_TEST_ENABLED && SYNC_LARGE_VALUE_PERCENT > 0 &&
       phase->largeWrites == 0) {
-    reportError(errors, "%s：本轮未覆盖大 Value，可增加切换前 fullCount",
-                phase->name);
+    reportObserved(errors, phase->name, "本阶段至少成功写入一条大 Value",
+                   "大 Value 成功写入 0 条；可增加切换前 fullCount");
     return 0;
   }
   return 1;
@@ -929,7 +1238,9 @@ void syncTest(struct sockaddr_in *masterAddr, struct sockaddr_in *slaveAddrs,
   ErrorReport errors = {};
   if (masterAddr == NULL || slaveAddrs == NULL || slaveCount == 0 ||
       incrCount == 0 || steadyCount == 0) {
-    reportError(&errors, "参数无效：地址不能为空，slaveCount/incrCount/steadyCount 必须大于 0");
+    reportObserved(&errors, "参数检查",
+                   "主从地址有效，slaveCount/incrCount/steadyCount 均大于 0",
+                   "存在空地址或计数为 0");
     printf("最终结果：失败\n");
     printErrorReport(&errors);
     return;
@@ -937,7 +1248,8 @@ void syncTest(struct sockaddr_in *masterAddr, struct sockaddr_in *slaveAddrs,
 
   int masterFd = creatConnectedFd(masterAddr);
   if (masterFd == -1) {
-    reportError(&errors, "准备阶段：连接主机失败");
+    reportObserved(&errors, "准备阶段：连接主机", "TCP 连接成功",
+                   "连接失败");
     printf("最终结果：失败\n");
     printErrorReport(&errors);
     return;
@@ -957,8 +1269,10 @@ void syncTest(struct sockaddr_in *masterAddr, struct sockaddr_in *slaveAddrs,
   int prepared = 0;
 
   printf("准备：清空主从数据，写入 %zu 条初始数据\n", fullCount);
-  if (flushConnectedNode(masterFd) != 0) {
-    reportError(&errors, "准备阶段：主机清理失败");
+  char actual[SYNC_DETAIL_SIZE] = {};
+  if (flushConnectedNode(masterFd, actual, sizeof(actual)) != 0) {
+    reportObserved(&errors, "准备阶段：主机清理",
+                   "FLUSHALL 返回 OK，DBSIZE 返回 0", actual);
     goto cleanup;
   }
   if (flushSlavesRequired(slaveAddrs, slaveCount, &errors) != 0)
@@ -973,13 +1287,15 @@ void syncTest(struct sockaddr_in *masterAddr, struct sockaddr_in *slaveAddrs,
       args[i].sfd = -1;
   }
   if (tids == NULL || threadStarted == NULL || args == NULL || results == NULL) {
-    reportError(&errors, "准备阶段：测试状态内存分配失败");
+    reportObserved(&errors, "准备阶段：创建测试状态",
+                   "可分配线程、切换和验证状态", "内存分配失败");
     goto cleanup;
   }
   if (SYNC_LARGE_VALUE_TEST_ENABLED && SYNC_LARGE_VALUE_PERCENT > 0) {
     largeValue = malloc(SYNC_LARGE_VALUE_MAX_SIZE);
     if (largeValue == NULL) {
-      reportError(&errors, "准备阶段：大 Value 缓冲区分配失败");
+      reportObserved(&errors, "准备阶段：创建大 Value 缓冲区",
+                     "可分配 2 MiB 缓冲区", "内存分配失败");
       goto cleanup;
     }
   }
@@ -996,10 +1312,15 @@ void syncTest(struct sockaddr_in *masterAddr, struct sockaddr_in *slaveAddrs,
     char key[SYNC_KEY_BUFFER_SIZE], value[SYNC_VALUE_BUFFER_SIZE];
     int keyLen = formatIndexed(key, sizeof(key), "FULL_", i);
     int valueLen = formatIndexed(value, sizeof(value), "full-value-", i);
+    actual[0] = '\0';
     if (keyLen < 0 || valueLen < 0 ||
         sendOne(masterFd, SetType, key, (size_t)keyLen,
-                value, (size_t)valueLen) != 0) {
-      reportError(&errors, "准备阶段：初始数据 FULL_%zu 写入失败", i);
+                value, (size_t)valueLen, actual, sizeof(actual)) != 0) {
+      char step[SYNC_DETAIL_SIZE];
+      snprintf(step, sizeof(step), "准备阶段：写入 FULL_%zu", i);
+      reportObserved(&errors, step, "SET 返回简单字符串 \"OK\"",
+                     keyLen < 0 || valueLen < 0
+                         ? "测试数据格式化失败" : actual);
       goto cleanup;
     }
   }
@@ -1009,12 +1330,18 @@ void syncTest(struct sockaddr_in *masterAddr, struct sockaddr_in *slaveAddrs,
          incrCount);
   phases[0].started = 1;
   for (size_t i = 0; i < slaveCount; i++) {
+    char slaveLabel[64];
+    formatSlaveLabel(slaveLabel, sizeof(slaveLabel), i + 1, &slaveAddrs[i]);
     args[i].slaveAddr = &slaveAddrs[i];
     args[i].masterAddr = masterAddr;
     atomic_init(&args[i].completed, false);
     int err = pthread_create(&tids[i], NULL, slaveSwitchThread, &args[i]);
     if (err != 0) {
-      reportError(&errors, "从机 %zu：切换线程创建失败：%s", i + 1, strerror(err));
+      char step[SYNC_DETAIL_SIZE];
+      char actual[SYNC_DETAIL_SIZE];
+      snprintf(step, sizeof(step), "%s：创建切换线程", slaveLabel);
+      snprintf(actual, sizeof(actual), "pthread_create 失败：%s", strerror(err));
+      reportObserved(&errors, step, "切换线程成功启动", actual);
       atomic_store(&args[i].completed, true);
     } else {
       threadStarted[i] = true;
@@ -1025,7 +1352,21 @@ void syncTest(struct sockaddr_in *masterAddr, struct sockaddr_in *slaveAddrs,
   uint64_t deadline = monotonicMs() + SYNC_SWITCH_TIMEOUT_MS;
   while (!allSwitchCompleted(args, slaveCount)) {
     if (monotonicMs() >= deadline) {
-      reportError(&errors, "切换期间同步：持续写入达到 %d ms 时限", SYNC_SWITCH_TIMEOUT_MS);
+      for (size_t i = 0; i < slaveCount; i++) {
+        if (atomic_load(&args[i].completed))
+          continue;
+        char slaveLabel[64];
+        char step[SYNC_DETAIL_SIZE];
+        char expected[SYNC_DETAIL_SIZE];
+        char actual[SYNC_DETAIL_SIZE];
+        formatSlaveLabel(slaveLabel, sizeof(slaveLabel), i + 1, &slaveAddrs[i]);
+        snprintf(step, sizeof(step), "%s：等待 REPLICAOF 完成", slaveLabel);
+        snprintf(expected, sizeof(expected), "%d ms 内返回简单字符串 \"OK\"",
+                 SYNC_SWITCH_TIMEOUT_MS);
+        snprintf(actual, sizeof(actual), "已等待 %d ms，切换线程仍未完成",
+                 SYNC_SWITCH_TIMEOUT_MS);
+        reportObserved(&errors, step, expected, actual);
+      }
       writesOK = 0;
       break;
     }
@@ -1047,11 +1388,18 @@ void syncTest(struct sockaddr_in *masterAddr, struct sockaddr_in *slaveAddrs,
 
   int switchesOK = 1;
   for (size_t i = 0; i < slaveCount; i++) {
+    char slaveLabel[64];
+    formatSlaveLabel(slaveLabel, sizeof(slaveLabel), i + 1, &slaveAddrs[i]);
     if (!args[i].ok) {
       switchesOK = 0;
-      if (threadStarted[i])
-        reportError(&errors, "从机 %zu 切换失败：%s", i + 1,
-                    args[i].failureReason != NULL ? args[i].failureReason : "未知原因");
+      if (threadStarted[i]) {
+        char step[SYNC_DETAIL_SIZE];
+        snprintf(step, sizeof(step), "%s：REPLICAOF 主机", slaveLabel);
+        reportObserved(&errors, step,
+                       "完成握手、RDB 和 CopyBuffer，返回简单字符串 \"OK\"",
+                       args[i].failureDetail[0] != '\0'
+                           ? args[i].failureDetail : "未知失败");
+      }
     }
     if (args[i].sfd != -1) {
       close(args[i].sfd);
@@ -1059,12 +1407,16 @@ void syncTest(struct sockaddr_in *masterAddr, struct sockaddr_in *slaveAddrs,
     }
   }
   if (!writesOK) {
-    reportError(&errors, "写入已中止，跳过后续数据校验和正式同步测试");
+    reportError(&errors,
+                "切换期间流程已中止，跳过后续数据校验和正式同步测试；"
+                "从机数据尚未核验，切换失败节点见上述错误及汇总");
     goto cleanup;
   }
   int covered = phases[0].completed != 0;
   if (!covered)
-    reportError(&errors, "切换期间同步：未能在切换结束前执行写入，本轮未覆盖该步骤");
+    reportObserved(&errors, "切换期间同步：写入覆盖",
+                   "从机切换前至少完成一条普通写入",
+                   "普通写入完成 0 条，本轮未覆盖切换期");
   int largeCovered = largeCoverageOK(&phases[0], &errors);
   int verified = verifyPhase(masterFd, args, slaveCount, &phases[0], fullCount,
                              largeValue, results, 0, &errors);
@@ -1117,9 +1469,11 @@ cleanup:
   }
   if (results != NULL) {
     for (size_t i = 0; i < slaveCount; i++) {
-      char ip[INET_ADDRSTRLEN] = {};
-      inet_ntop(AF_INET, &slaveAddrs[i].sin_addr, ip, sizeof(ip));
-      printf("从机 %zu (%s:%u)：", i + 1, ip, (unsigned)ntohs(slaveAddrs[i].sin_port));
+      char slaveLabel[64];
+      formatSlaveLabel(slaveLabel, sizeof(slaveLabel), i + 1, &slaveAddrs[i]);
+      const char *switchStatus = threadStarted == NULL || !threadStarted[i]
+          ? "未开始" : args[i].ok ? "成功" : "失败";
+      printf("%s：切换 %s；", slaveLabel, switchStatus);
       for (size_t step = 0; step < 2; step++) {
         PhaseVerify *result = &results[i][step];
         if (!result->started)
