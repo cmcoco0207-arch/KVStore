@@ -33,6 +33,9 @@ typedef struct CharP {
 } CharP;
 SEC("uprobe/kvModOpr")
 int BPF_UPROBE(KVModOpr, int opr, CharP *key, CharP *value) {
+  if (opr != 1 && opr != 3)
+    return 0;
+
   u32 keyE = 0;
   char *dataP = bpf_map_lookup_elem(&scratch_map, &keyE);
   if (dataP == NULL)
@@ -40,6 +43,20 @@ int BPF_UPROBE(KVModOpr, int opr, CharP *key, CharP *value) {
 
   SyncEvent *hdr = (SyncEvent *)dataP;
   hdr->type = opr;
+
+  // 将目标身份固定在事件产生时，避免消费队列期间才看到 state=2 而漏投递。
+  int hasTarget = 0;
+#pragma unroll
+  for (int i = 0; i < SyncSlaveDevSize; i++) {
+    __u32 index = i;
+    SyncSlaveDev *dev = bpf_map_lookup_elem(&slave_info, &index);
+    int devId = dev != NULL && dev->state == 2 ? dev->devId : 0;
+    hdr->targetDevId[i] = devId;
+    if (devId > 0)
+      hasTarget = 1;
+  }
+  if (!hasTarget)
+    return 0;
 
   // char* dataPEnd = (char*)dataP + EventSize;
   size_t keyLen = 0;
