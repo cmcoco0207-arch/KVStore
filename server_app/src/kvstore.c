@@ -640,7 +640,9 @@ static int kvDBSize() {
 }
 
 // 执行写操作的函数
-static int kvModOpr(int opr, CharP *key, CharP *value) {
+// sync_app 通过 ELF 符号名挂载 uprobe，Release 构建也必须保留独立函数。
+__attribute__((noinline, used)) static int kvModOpr(int opr, CharP *key,
+                                                    CharP *value) {
   int res = -1;
   if (opr == eCmdSet)
     res = kvSet(key, value);
@@ -1933,7 +1935,7 @@ int main(int argc, char *argv[]) {
   if (jemallocHandle != NULL) {
     printf("SUCCESS: jemalloc is loaded!\n");
   } else {
-    creatMemPool(&kv_memPool, 10000);
+    //creatMemPool(&kv_memPool, 10000);
     printf("FAILURE: Standard malloc is being used.\n");
   }
 
@@ -1974,8 +1976,8 @@ int main(int argc, char *argv[]) {
 #endif
 
   dest_kvengine();
-  if (jemallocHandle == NULL)
-    destroyMemPool(&kv_memPool);
+  // if (jemallocHandle == NULL)
+  //   destroyMemPool(&kv_memPool);
   printf("Exit Server\n");
 
   return 0;
