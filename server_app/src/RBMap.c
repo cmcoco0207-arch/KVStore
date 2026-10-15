@@ -2,7 +2,7 @@
 
 static int nodeCmp(MapNode* a, MapNode* b)
 {
-	return a->key < b->key;
+	return (a->key > b->key) - (a->key < b->key);
 }
 
 RB_GENERATE(RBMap, MapNode, entry, nodeCmp);
