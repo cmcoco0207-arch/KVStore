@@ -14,6 +14,8 @@ typedef struct SyncEvent
 	__u8 type;
 	size_t keyLen;
 	size_t valueLen;
+	// 捕获命令时处于旁路同步状态的从机；0 表示不投递该槽位。
+	int targetDevId[SyncSlaveDevSize];
 	//key value
 }SyncEvent;
 

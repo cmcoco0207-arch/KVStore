@@ -1,5 +1,6 @@
 #include "../include/dispatcher.h"
 #include "../include/RBMap.h"
+#include "kvlog.h"
 // #include "defer.h"
 #include <strings.h>
 
@@ -196,8 +197,12 @@ int msgInputCB(int key, CharP *msg, char **response, int *replyLen) {
     size_t offset = used;
     int res = analysisResp(dataBuffer + offset, dataLen - offset, &resp, &used);
     if (res != eNoError) {
-      if (res == -2) // buffer不合法
+      if (res == -2) { // buffer不合法
+        log_error("invalid RESP fd=%d offset=%zu buffered_bytes=%zu first_byte=0x%02x dropping=%zu",
+                  key, offset, dataLen, (unsigned char)dataBuffer[offset],
+                  dataLen - offset);
         used = dataLen;
+      }
       break;
     }
 

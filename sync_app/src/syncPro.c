@@ -1,5 +1,6 @@
 #include "../include/hookCmd.h"
 #include "../include/sync.h"
+#include "kvlog.h"
 #include <assert.h>
 #include <bits/types.h>
 #include <errno.h>
@@ -7,6 +8,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 volatile sig_atomic_t g_syncAppExit = 0;
@@ -40,6 +42,15 @@ int main(int argc, char **argv) {
   pid_t serverPid = atoi(argv[2]);
   const char *udsPath = argv[3];
   const char *pingMapPath = argv[4];
+  unsigned port = 0;
+  const char *portText = strstr(udsPath, "/kvs_");
+  if (portText != NULL) {
+    unsigned long parsed = strtoul(portText + 5, NULL, 10);
+    if (parsed <= 65535)
+      port = (unsigned)parsed;
+  }
+  kvsLogInit("kvstore_sync", port);
+  log_info("sync app starting server_pid=%ld", (long)serverPid);
 
   printf("KVStore_Path: %s\n", serverPath);
   printf("KVStore_Pid: %d\n", serverPid);
@@ -57,16 +68,19 @@ int main(int argc, char **argv) {
 
   if (initBPF(serverPath, serverPid, pingMapPath, handleEventCB) != 0) {
     fprintf(stderr, "initBPF fail\n");
+    log_error("BPF initialization failed server_pid=%ld", (long)serverPid);
     return -1;
   }
 
  if (initSync(&g_monitorExit, udsPath,
              queyEnableDev, updateDevState) != 0) {
   fprintf(stderr, "initSync failed\n");
+  log_error("sync initialization failed server_pid=%ld", (long)serverPid);
   destroyBPF();
   return -1;
 }
   printf("initSync succeed\n");
+  log_info("sync app ready server_pid=%ld", (long)serverPid);
 
   doBPFRingPoll(&g_syncAppExit, &g_monitorExit);
 
@@ -75,5 +89,6 @@ int main(int argc, char **argv) {
   destroyBPF();
 
   printf("sync app exit\n");
+  log_info("sync app exit server_pid=%ld", (long)serverPid);
   return 0;
 }

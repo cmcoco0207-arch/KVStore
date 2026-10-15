@@ -8,6 +8,7 @@ typedef struct SyncCMD {
   __u8 opr;
   size_t keyLen;
   size_t valueLen;
+  int targetDevId[SyncSlaveDevSize];
   char *key;
   char *value;
 } SyncCMD;

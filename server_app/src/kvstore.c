@@ -1,4 +1,5 @@
 #include "base.h"
+#include "kvlog.h"
 #include "protocol.h"
 #include "resp.h"
 #include <arpa/inet.h>
@@ -108,7 +109,14 @@ static int slaveMapUpdate(int idx, SlaveDev *info) {
       .value = (uint64_t)(uintptr_t)&dev,
       .flags = BPF_ANY,
   };
-  return (int)syscall(SYS_bpf, BPF_MAP_UPDATE_ELEM, &attr, sizeof(attr));
+  int result = (int)syscall(SYS_bpf, BPF_MAP_UPDATE_ELEM, &attr, sizeof(attr));
+  if (result == 0)
+    log_info("replica state slot=%d handle=%d state=%d fd=%d", idx,
+             info->devId, info->state, info->syncFd);
+  else
+    log_error("replica state update failed slot=%d handle=%d state=%d errno=%d",
+              idx, info->devId, info->state, errno);
+  return result;
 }
 
 static int getPinMapFd() {
@@ -164,6 +172,8 @@ static int activeFullSyncCount(void) {
 
 static void clearFullSyncSlot(int index, const char *reason) {
   SlaveDev *dev = &g_slaveDevs[index];
+  log_error("full sync failed slot=%d handle=%d fd=%d state=%d reason=%s",
+            index, dev->devId, dev->syncFd, dev->state, reason);
   fprintf(stderr, "Full sync handle=%d fd=%d failed: %s\n",
           dev->devId, dev->syncFd, reason);
   SlaveDev empty = {};
@@ -663,6 +673,8 @@ static int syncRDBFromMaster(int masterFd) {
   size_t ret = sendAll(masterFd, pChar.buffer, pChar.length);
   if (ret != pChar.length) {
     printf("Send PSYNC command fail\n");
+    log_error("RDB request failed handle=%d fd=%d sent=%zu expected=%zu",
+              g_slaveHandle, masterFd, ret, pChar.length);
     free(pChar.buffer);
     close(masterFd);
     return -2;
@@ -674,16 +686,20 @@ static int syncRDBFromMaster(int masterFd) {
   size_t recvSize = sizeof(size_t);
   if (recvAll(masterFd, (char *)&recvSize, sizeof(size_t), 30000) != sizeof(size_t)) {
     printf("Recv RDB file size fail\n");
+    log_error("RDB header receive failed handle=%d fd=%d", g_slaveHandle,
+              masterFd);
     close(masterFd);
     return -2;
   }
 
   if (recvSize == NPOS) {
     printf("Recv RDB file size fail\n");
+    log_error("RDB rejected handle=%d fd=%d", g_slaveHandle, masterFd);
     close(masterFd);
     return -2;
   } else if (recvSize == 0) {
     printf("No RDB file data\n");
+    log_info("RDB empty handle=%d fd=%d", g_slaveHandle, masterFd);
     return 0;
   }
 
@@ -691,11 +707,15 @@ static int syncRDBFromMaster(int masterFd) {
   char *mapData = mmap(NULL, recvSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (mapData == MAP_FAILED) {
     printf("Recv RDB file mmap fail\n");
+    log_error("RDB allocation failed handle=%d bytes=%zu errno=%d",
+              g_slaveHandle, recvSize, errno);
     close(masterFd);
     return -2;
   }
   if ((size_t)recvAll(masterFd, mapData, recvSize, 30000) != recvSize) {
     printf("Recv RDB file fail\n");
+    log_error("RDB body receive failed handle=%d bytes=%zu fd=%d",
+              g_slaveHandle, recvSize, masterFd);
     munmap(mapData, recvSize);
     close(masterFd);
     return -2;
@@ -712,6 +732,8 @@ static int syncRDBFromMaster(int masterFd) {
     destroyChar(value);
   }
   munmap(mapData, recvSize);
+  log_info("RDB applied handle=%d bytes=%zu keys=%u", g_slaveHandle,
+           recvSize, bufferInfor.count);
   freeBufferInfor(&bufferInfor);
   return 0;
 }
@@ -741,6 +763,8 @@ static int syncCopyCacheFromMaster(int masterFd) {
     size_t ret = sendAll(masterFd, pChar.buffer, pChar.length);
     if (ret != pChar.length) {
       printf("Send PSYNC command fail\n");
+      log_error("copy buffer request failed handle=%d fd=%d sent=%zu expected=%zu",
+                g_slaveHandle, masterFd, ret, pChar.length);
       free(pChar.buffer);
       close(masterFd);
       return -2;
@@ -752,18 +776,25 @@ static int syncCopyCacheFromMaster(int masterFd) {
   size_t recvSize = 0;
   if (recvAll(masterFd, (char *)&recvSize, sizeof(size_t), 30000) != sizeof(size_t)) {
     printf("Recv copy buffer size fail\n");
+    log_error("copy buffer header receive failed handle=%d fd=%d",
+              g_slaveHandle, masterFd);
     close(masterFd);
     return -2;
   }
 
   printf("Pending copy size:%zu\n", recvSize);
+  log_info("copy buffer received header handle=%d bytes=%zu fd=%d",
+           g_slaveHandle, recvSize, masterFd);
 
   if (recvSize == NPOS) {
     printf("Recv copy buffer size fail\n");
+    log_error("copy buffer rejected handle=%d fd=%d", g_slaveHandle,
+              masterFd);
     close(masterFd);
     return -2;
   } else if (recvSize == 0) {
     printf("No copy buffer data\n");
+    log_info("copy buffer empty handle=%d fd=%d", g_slaveHandle, masterFd);
     close(masterFd);
     return 0;
   }
@@ -771,6 +802,8 @@ static int syncCopyCacheFromMaster(int masterFd) {
   char *recvMMap = mmap(NULL, recvSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (recvMMap == MAP_FAILED) {
     printf("Recv copy buffer mmap fail\n");
+    log_error("copy buffer allocation failed handle=%d bytes=%zu errno=%d",
+              g_slaveHandle, recvSize, errno);
     close(masterFd);
     return -2;
   }
@@ -778,6 +811,8 @@ static int syncCopyCacheFromMaster(int masterFd) {
   // 读取增量数据
   if ((size_t)recvAll(masterFd, recvMMap, recvSize, 30000) != recvSize) {
     printf("Recv copy buffer fail\n");
+    log_error("copy buffer body receive failed handle=%d bytes=%zu fd=%d",
+              g_slaveHandle, recvSize, masterFd);
     munmap(recvMMap, recvSize);
     close(masterFd);
     return -2;
@@ -785,6 +820,7 @@ static int syncCopyCacheFromMaster(int masterFd) {
 
   // 解析 cmd
   int count = 0;
+  int applyErrors = 0;
   size_t pos = 0;
   while (1) {
     ProtocolCMD cmd = {};
@@ -793,17 +829,27 @@ static int syncCopyCacheFromMaster(int masterFd) {
       break;
     CharP key = {.buffer = cmd.key, .length = cmd.keyLen};
     CharP value = {.buffer = cmd.value, .length = cmd.valueLen};
+    int applyResult = 0;
     if (cmd.type == eCmdSet)
-      kvSet(&key, &value);
+      applyResult = kvSet(&key, &value);
     else if (cmd.type == eCmdDel)
-      kvDel(&key);
-    else
+      applyResult = kvDel(&key);
+    else {
       printf("Unknown type of command\n");
+      applyResult = -1;
+    }
+    if (applyResult != 0)
+      applyErrors++;
     pos += res;
     count++;
   }
 
   printf("Recv copy buffer count:%d\n", count);
+  log_info("copy buffer applied handle=%d commands=%d parsed_bytes=%zu total_bytes=%zu apply_errors=%d",
+           g_slaveHandle, count, pos, recvSize, applyErrors);
+  if (pos != recvSize || applyErrors != 0)
+    log_error("copy buffer incomplete handle=%d parsed_bytes=%zu total_bytes=%zu apply_errors=%d",
+              g_slaveHandle, pos, recvSize, applyErrors);
 
   munmap(recvMMap, recvSize);
   return 0;
@@ -1051,6 +1097,9 @@ static int syncCopyBufferToSlaver(SlaveDev *slaveDev) {
   }
   printf("Send copy buffer count:%zu size:%zu\n",
          copyBufferCount(copyBuffer), sendBuffer.length);
+  log_info("copy buffer snapshot slot=%d handle=%d fd=%d commands=%zu bytes=%zu",
+           index, slaveDev->devId, sessionFd, copyBufferCount(copyBuffer),
+           sendBuffer.length);
 
   // 保留原有的 state=2 切换时机；发送完成确认另行设计。
   slaveDev->state = 2;
@@ -1904,6 +1953,9 @@ int main(int argc, char *argv[]) {
   initConfig(argv[1]);
 
   int port = _config.startPort;
+  kvsLogInit("kvstore_server", (unsigned)port);
+  log_info("server configured port=%d mode=%d structure=%d", port,
+           _config.grade, _config.structure);
 
   printf("Init kvengine\n");
   init_kvengine();

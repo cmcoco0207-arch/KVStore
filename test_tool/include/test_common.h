@@ -59,7 +59,24 @@ typedef struct CMD {
   CMDType type;
   CharP   key;
   CharP   value;
+  size_t expectedValueLen;
+  uint64_t expectedValueHash;
+  int compareValueHash;
 } CMD;
+
+#define TEST_REPORT_MAX_ERRORS 24
+typedef struct {
+  char messages[TEST_REPORT_MAX_ERRORS][384];
+  size_t count;
+  size_t omitted;
+} TestErrorReport;
+
+typedef struct {
+  int commandIndex; // 批次中首条失败命令的下标；通信失败时为 -1。
+  size_t failedCount;
+  char expected[128];
+  char actual[192];
+} RequestDiagnostic;
 
 typedef struct {
   size_t *data;
@@ -89,3 +106,10 @@ int   recvRespAll(int fd, Resp *respArray, int expectedCount, CharP *outBuffer);
 void  copyRespData(Resp *resp);
 int   validateResp(const CMD *cmd, const Resp *resp);
 int   request(int fd, CMD *cmds, int size);
+int   requestDetailed(int fd, CMD *cmds, int size, RequestDiagnostic *diagnostic);
+uint64_t testValueHash(const char *data, size_t len);
+int   testRunBatch(int fd, CMD *cmds, int size, const char *phase,
+                   size_t batchNumber, TestErrorReport *report);
+void  testReportObserved(TestErrorReport *report, const char *step,
+                         const char *expected, const char *actual);
+void  testReportPrint(const TestErrorReport *report);

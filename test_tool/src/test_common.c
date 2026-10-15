@@ -1,6 +1,7 @@
 #include "../include/test_common.h"
 
 #include <assert.h>
+#include <poll.h>
 #include <time.h>
 
 /* -------- 命令字符串（仅 cmdToRespMsg 内部使用） -------- */
@@ -117,23 +118,31 @@ char *generateRandomString(int min_len, int max_len, int *out_len) {
 
 /* -------- 网络工具 -------- */
 int sendTo(int fd, CharP *msg) {
-  int res = 0;
-  int pos = 0;
-  while (1) {
-    res = send(fd, msg->data + pos, msg->len - pos, 0);
+  size_t pos = 0;
+  while (pos < msg->len) {
+    ssize_t res = send(fd, msg->data + pos, msg->len - pos, MSG_NOSIGNAL);
     if (res > 0) {
-      pos += res;
-      if (pos == (int)msg->len)
-        break;
+      pos += (size_t)res;
     } else if (res == 0) {
       return 0;
-    } else if (res == -1) {
-      if (errno == EWOULDBLOCK || errno == EAGAIN)
+    } else {
+      if (errno == EINTR)
         continue;
+      if (errno == EWOULDBLOCK || errno == EAGAIN) {
+        struct pollfd pfd = {.fd = fd, .events = POLLOUT};
+        int ready;
+        do {
+          ready = poll(&pfd, 1, 30000);
+        } while (ready < 0 && errno == EINTR);
+        if (ready > 0)
+          continue;
+        if (ready == 0)
+          errno = ETIMEDOUT;
+      }
       return -1;
     }
   }
-  return pos;
+  return (int)pos;
 }
 
 int creatConnectedFd(struct sockaddr_in *addr) {
@@ -145,12 +154,15 @@ int creatConnectedFd(struct sockaddr_in *addr) {
 
   if (connect(fd, (struct sockaddr *)(addr), sizeof(struct sockaddr_in)) != 0) {
     printf("connect fail\n");
+    close(fd);
     return -1;
   }
 
   int flags = fcntl(fd, F_GETFL, 0);
-  if (flags == -1)
+  if (flags == -1) {
+    close(fd);
     return -1;
+  }
 
   fcntl(fd, F_SETFL, flags | O_NONBLOCK);
   return fd;
@@ -339,27 +351,63 @@ int recvRespAll(int fd, Resp *respArray, int expectedCount, CharP *outBuffer) {
       CharP chunk = {.data = tempBuf, .len = r};
       appendChar(&recvBuf, &chunk, 1);
     } else if (r == 0) {
+      errno = ECONNRESET;
       free(recvBuf.data);
       return -1;
+    } else if (errno == EINTR) {
+      continue;
+    } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      struct pollfd pfd = {.fd = fd, .events = POLLIN};
+      int ready;
+      do {
+        ready = poll(&pfd, 1, 30000);
+      } while (ready < 0 && errno == EINTR);
+      if (ready <= 0) {
+        if (ready == 0)
+          errno = ETIMEDOUT;
+        free(recvBuf.data);
+        return -1;
+      }
+      continue;
     } else {
-      if (errno != EAGAIN && errno != EWOULDBLOCK)
-        continue;
-      // 非阻塞 fd 暂无数据，尝试解析已收到的
+      free(recvBuf.data);
+      return -1;
     }
 
-    // 尝试解析缓冲区里的 RESP
+    // 先只统计完整回复；接收缓冲区扩容可能移动地址，不能提前保留解析指针。
     while (parsedCount < expectedCount) {
+      if (parsedLen == recvBuf.len)
+        break;
       size_t used = 0;
+      Resp parsed = {};
       int    res  = analysisResp(recvBuf.data + parsedLen,
                                  recvBuf.len - parsedLen,
-                                 &respArray[parsedCount], &used);
+                                 &parsed, &used);
       if (res == 0) {
+        freeResp(&parsed, 0);
         parsedLen += used;
         parsedCount++;
+      } else if (res == -2) {
+        free(recvBuf.data);
+        errno = EPROTO;
+        return -1;
       } else {
         break; // 数据不完整或解析失败，继续接收
       }
     }
+  }
+
+  // 全部数据到齐后再解析一次，此时指针指向最终的接收缓冲区。
+  parsedLen = 0;
+  for (int i = 0; i < expectedCount; i++) {
+    size_t used = 0;
+    if (analysisResp(recvBuf.data + parsedLen, recvBuf.len - parsedLen,
+                     &respArray[i], &used) != 0 || used == 0) {
+      free(recvBuf.data);
+      errno = EPROTO;
+      return -1;
+    }
+    parsedLen += used;
   }
 
   *outBuffer = recvBuf;
@@ -504,4 +552,251 @@ int request(int fd, CMD *cmds, int size) {
     return 0;
   printf("The returned result does not meet the expectations\n");
   return -2;
+}
+
+void testReportObserved(TestErrorReport *report, const char *step,
+                        const char *expected, const char *actual) {
+  if (report->count >= TEST_REPORT_MAX_ERRORS) {
+    report->omitted++;
+    return;
+  }
+  snprintf(report->messages[report->count++],
+           sizeof(report->messages[0]),
+           "%s\n   预期：%s\n   实际：%s", step, expected, actual);
+}
+
+void testReportPrint(const TestErrorReport *report) {
+  printf("\n========== 错误报告 ==========\n");
+  if (report->count == 0)
+    printf("无\n");
+  for (size_t i = 0; i < report->count; i++)
+    printf("%zu. %s\n", i + 1, report->messages[i]);
+  if (report->omitted != 0)
+    printf("另有 %zu 条错误未列出\n", report->omitted);
+  printf("==============================\n");
+}
+
+uint64_t testValueHash(const char *data, size_t len) {
+  uint64_t hash = UINT64_C(14695981039346656037);
+  for (size_t i = 0; i < len; i++) {
+    hash ^= (unsigned char)data[i];
+    hash *= UINT64_C(1099511628211);
+  }
+  return hash;
+}
+
+static void expectedReply(const CMD *cmd, char *out, size_t size) {
+  switch (cmd->type) {
+  case SetType:
+  case CloseAOFType:
+  case RunningAOFType:
+  case ShutdownType:
+    snprintf(out, size, "简单字符串 \"OK\"");
+    break;
+  case GetType:
+    if (cmd->compareValueHash)
+      snprintf(out, size, "Bulk String %zu 字节，FNV64=%016llx",
+               cmd->expectedValueLen,
+               (unsigned long long)cmd->expectedValueHash);
+    else if (cmd->value.data == NULL)
+      snprintf(out, size, "非空 Bulk String（key 存在）");
+    else
+      snprintf(out, size, "与写入值一致的 Bulk String（%zu 字节）",
+               cmd->value.len);
+    break;
+  case DelType:
+    snprintf(out, size, "整数 1（key 已删除）");
+    break;
+  case DBSizeType:
+    snprintf(out, size, "整数（数据库大小）");
+    break;
+  default:
+    snprintf(out, size, "命令的有效回复");
+    break;
+  }
+}
+
+static void observedReply(const Resp *resp, char *out, size_t size) {
+  switch (resp->type) {
+  case eString:
+    snprintf(out, size, "简单字符串 %.*s",
+             (int)(resp->data.strData.dataLen < 60
+                       ? resp->data.strData.dataLen : 60),
+             resp->data.strData.data != NULL ? resp->data.strData.data : "");
+    break;
+  case eBulkString:
+    if (resp->data.binStrData.dataLen == (size_t)-1) {
+      snprintf(out, size, "Null Bulk String（key 不存在）");
+    } else {
+      size_t len = resp->data.binStrData.dataLen;
+      uint64_t hash = resp->data.binStrData.data != NULL
+          ? testValueHash(resp->data.binStrData.data, len) : 0;
+      if (len <= 40 && resp->data.binStrData.data != NULL) {
+        int printable = 1;
+        for (size_t i = 0; i < len; i++) {
+          unsigned char ch = (unsigned char)resp->data.binStrData.data[i];
+          if (ch < 32 || ch > 126 || ch == '"' || ch == '\\')
+            printable = 0;
+        }
+        if (printable) {
+          snprintf(out, size, "Bulk String \"%.*s\"（%zu 字节）",
+                   (int)len, resp->data.binStrData.data, len);
+          break;
+        }
+      }
+      snprintf(out, size, "Bulk String %zu 字节，FNV64=%016llx", len,
+               (unsigned long long)hash);
+    }
+    break;
+  case eIntegers:
+    snprintf(out, size, "整数 %d", resp->data.intData.value);
+    break;
+  case eError:
+    snprintf(out, size, "服务端错误 %.*s %.*s",
+             (int)(resp->data.errData.errType.dataLen < 30
+                       ? resp->data.errData.errType.dataLen : 30),
+             resp->data.errData.errType.data != NULL
+                 ? resp->data.errData.errType.data : "",
+             (int)(resp->data.errData.errInfor.dataLen < 80
+                       ? resp->data.errData.errInfor.dataLen : 80),
+             resp->data.errData.errInfor.data != NULL
+                 ? resp->data.errData.errInfor.data : "");
+    break;
+  default:
+    snprintf(out, size, "RESP 类型 %d", resp->type);
+    break;
+  }
+}
+
+static int replyMatches(const CMD *cmd, const Resp *resp) {
+  switch (cmd->type) {
+  case SetType:
+  case CloseAOFType:
+  case RunningAOFType:
+  case ShutdownType:
+    return resp->type == eString && resp->data.strData.dataLen == 2
+           && memcmp(resp->data.strData.data, "OK", 2) == 0;
+  case GetType:
+    if (resp->type != eBulkString
+        || resp->data.binStrData.dataLen == (size_t)-1
+        || (resp->data.binStrData.dataLen == 2
+            && resp->data.binStrData.data != NULL
+            && memcmp(resp->data.binStrData.data, "-1", 2) == 0))
+      return 0;
+    if (cmd->compareValueHash)
+      return cmd->expectedValueLen == resp->data.binStrData.dataLen
+             && testValueHash(resp->data.binStrData.data,
+                              resp->data.binStrData.dataLen)
+                    == cmd->expectedValueHash;
+    return cmd->value.data == NULL
+           || (cmd->value.len == resp->data.binStrData.dataLen
+               && memcmp(cmd->value.data, resp->data.binStrData.data,
+                         cmd->value.len) == 0);
+  case DelType:
+    return resp->type == eIntegers && resp->data.intData.value == 1;
+  case DBSizeType:
+    return resp->type == eIntegers;
+  default:
+    return 0;
+  }
+}
+
+int requestDetailed(int fd, CMD *cmds, int size,
+                    RequestDiagnostic *diagnostic) {
+  *diagnostic = (RequestDiagnostic){.commandIndex = -1};
+  if (size <= 0) {
+    snprintf(diagnostic->actual, sizeof(diagnostic->actual),
+             "无效的命令数量 %d", size);
+    return -1;
+  }
+  CharP msg = cmdToRespMsg(cmds, size);
+  if (msg.data == NULL) {
+    snprintf(diagnostic->actual, sizeof(diagnostic->actual),
+             "命令编码或内存分配失败");
+    return -1;
+  }
+  int sent = sendTo(fd, &msg);
+  if (sent != (int)msg.len) {
+    snprintf(diagnostic->actual, sizeof(diagnostic->actual),
+             "发送失败：%s（已发送 %d/%zu 字节）",
+             sent < 0 ? strerror(errno) : "连接关闭", sent > 0 ? sent : 0,
+             msg.len);
+    free(msg.data);
+    return -1;
+  }
+  free(msg.data);
+
+  Resp *replies = calloc((size_t)size, sizeof(*replies));
+  if (replies == NULL) {
+    snprintf(diagnostic->actual, sizeof(diagnostic->actual),
+             "回复状态内存分配失败");
+    return -1;
+  }
+  CharP recvBuf = {};
+  if (recvRespAll(fd, replies, size, &recvBuf) != 0) {
+    snprintf(diagnostic->actual, sizeof(diagnostic->actual),
+             "接收回复失败或回复不完整：%s", strerror(errno));
+    free(replies);
+    return -1;
+  }
+  for (int i = 0; i < size; i++) {
+    if (cmds[i].type == DBSizeType && size == 1
+        && replyMatches(&cmds[i], &replies[i]))
+      observedReply(&replies[i], diagnostic->actual,
+                    sizeof(diagnostic->actual));
+    if (!replyMatches(&cmds[i], &replies[i])) {
+      diagnostic->failedCount++;
+      if (diagnostic->commandIndex < 0) {
+        diagnostic->commandIndex = i;
+        expectedReply(&cmds[i], diagnostic->expected,
+                      sizeof(diagnostic->expected));
+        observedReply(&replies[i], diagnostic->actual,
+                      sizeof(diagnostic->actual));
+      }
+    }
+    freeResp(&replies[i], 0);
+  }
+  free(recvBuf.data);
+  free(replies);
+  return diagnostic->failedCount == 0 ? 0 : -2;
+}
+
+int testRunBatch(int fd, CMD *cmds, int size, const char *phase,
+                 size_t batchNumber, TestErrorReport *report) {
+  RequestDiagnostic diagnostic = {};
+  int result = requestDetailed(fd, cmds, size, &diagnostic);
+  if (result == 0) {
+    if (size == 1 && cmds[0].type == DBSizeType)
+      printf("    %s：%s\n", phase, diagnostic.actual);
+    return 0;
+  }
+
+  char step[160];
+  if (diagnostic.commandIndex >= 0) {
+    const CMD *cmd = &cmds[diagnostic.commandIndex];
+    const char *name = cmd->type == SetType ? "SET" :
+                       cmd->type == GetType ? "GET" :
+                       cmd->type == DelType ? "DEL" :
+                       cmd->type == DBSizeType ? "DBSIZE" :
+                       cmd->type == ShutdownType ? "SHUTDOWN" :
+                       cmd->type == CloseAOFType ? "CLOSEAOF" :
+                       cmd->type == RunningAOFType ? "RUNAOF" : "命令";
+    snprintf(step, sizeof(step), "%s：第 %zu 批第 %d 条 %s key=%.*s",
+             phase, batchNumber, diagnostic.commandIndex + 1, name,
+             (int)(cmd->key.len < 48 ? cmd->key.len : 48),
+             cmd->key.data != NULL ? cmd->key.data : "");
+    testReportObserved(report, step, diagnostic.expected, diagnostic.actual);
+    if (diagnostic.failedCount > 1) {
+      char actual[128];
+      snprintf(actual, sizeof(actual), "%zu/%d 条响应不符合预期；上方显示首条",
+               diagnostic.failedCount, size);
+      testReportObserved(report, phase, "本批全部响应符合预期", actual);
+    }
+  } else {
+    snprintf(step, sizeof(step), "%s：第 %zu 批（%d 条命令）",
+             phase, batchNumber, size);
+    testReportObserved(report, step, "请求发送成功并收到完整有效回复",
+                       diagnostic.actual);
+  }
+  return result;
 }

@@ -9,6 +9,8 @@ find_library(Z_LIB z REQUIRED)
 set(INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 set(SOURCES src/syncPro.c
+            ${CMAKE_SOURCE_DIR}/common/kvlog.c
+            ${CMAKE_SOURCE_DIR}/third_party/log.c/log.c
             src/hookCmd.c
             src/sync.c
             src/syncQueue.c
@@ -22,7 +24,8 @@ target_compile_options(kvstore_sync PRIVATE
     $<$<CONFIG:Release>:-O2>
 )
 
-target_include_directories(kvstore_sync PRIVATE ${INCLUDE_DIRS})
+target_include_directories(kvstore_sync PRIVATE ${INCLUDE_DIRS}
+    ${CMAKE_SOURCE_DIR}/common ${CMAKE_SOURCE_DIR}/third_party/log.c)
 
 target_link_libraries(kvstore_sync PRIVATE Threads::Threads ${BPF_LIB} ${ELF_LIB} ${Z_LIB})
 

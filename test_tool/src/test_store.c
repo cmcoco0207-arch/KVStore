@@ -2,180 +2,184 @@
 
 #include <time.h>
 
+#define STORE_BATCH_SIZE 5
+
+typedef struct {
+  size_t len;
+  uint64_t hash;
+} ValueSignature;
+
+static int makeStoreCommand(CMD *cmd, CMDType type, size_t key) {
+  char keyBuffer[32];
+  int keyLen = snprintf(keyBuffer, sizeof(keyBuffer), "%zu", key);
+  if (keyLen <= 0 || (size_t)keyLen >= sizeof(keyBuffer))
+    return -1;
+
+  *cmd = (CMD){.type = type};
+  cmd->key.data = malloc((size_t)keyLen);
+  if (cmd->key.data == NULL)
+    return -1;
+  cmd->key.len = (size_t)keyLen;
+  memcpy(cmd->key.data, keyBuffer, cmd->key.len);
+  if (type == SetType) {
+    int valueLen = 0;
+    cmd->value.data = generateRandomString(1, KeyRangeMax, &valueLen);
+    if (cmd->value.data == NULL)
+      return -1;
+    cmd->value.len = (size_t)valueLen;
+  }
+  return 0;
+}
+
+static void freeStoreBatch(CMD *cmds, size_t count) {
+  for (size_t i = 0; i < count; i++) {
+    free(cmds[i].key.data);
+    if (cmds[i].type == SetType)
+      free(cmds[i].value.data);
+    cmds[i] = (CMD){};
+  }
+}
+
 void storeTest(struct sockaddr_in *addr, size_t requestCount, int rdb) {
-  int fd = creatConnectedFd(addr);
-  if (fd == -1)
-    return;
-
-  printf("[1] 配置持久化模式\n");
-  // AOF 开关
-  if (rdb == 1) {
-    CMD cmd  = {};
-    cmd.type = CloseAOFType;
-    int res  = request(fd, &cmd, 1);
-    if (res == 0)
-      printf("    AOF 已关闭，使用 RDB 模式\n");
-  } else {
-    CMD cmd  = {};
-    cmd.type = RunningAOFType;
-    int res  = request(fd, &cmd, 1);
-    if (res == 0)
-      printf("    AOF 已启动\n");
-  }
-
-  static int groupSize = 5;
-  srand((unsigned int)time(NULL));
-
-  size_t key = 0;
-  char   keyBuffer[20] = {};
-  CMD   *cmds = (CMD *)malloc(sizeof(CMD) * groupSize);
-
-  size_t batchSize = requestCount / groupSize;
-  printf("[2] 写入测试数据 %zu 条...\n", requestCount);
-  for (size_t i = 0; i < batchSize; i++) {
-    for (size_t j = 0; j < (size_t)groupSize; j++) {
-      CMD *cmd = cmds + j;
-      memset(cmd, 0, sizeof(CMD));
-
-      cmd->type = SetType;
-
-      int len = snprintf(keyBuffer, 20, "%zu", key);
-      key++;
-
-      cmd->key.data = (char *)malloc(len);
-      cmd->key.len  = len;
-      memcpy(cmd->key.data, keyBuffer, len);
-
-      cmd->value.data = generateRandomString(1, KeyRangeMax, &len);
-      cmd->value.len  = len;
-    }
-
-    int res = request(fd, cmds, groupSize);
-
-    for (size_t j = 0; j < (size_t)groupSize; j++) {
-      CMD *cmd = cmds + j;
-      free(cmd->key.data);
-      free(cmd->value.data);
-    }
-
-    if (res == -1) {
-      free(cmds);
-      printf("Request fail\n");
-      return;
-    }
-  }
-
-  size_t onecSize = requestCount % groupSize;
-  for (size_t i = 0; i < onecSize; i++) {
-    CMD cmd  = {};
-    cmd.type = SetType;
-
-    int len = snprintf(keyBuffer, 20, "%zu", key);
-    key++;
-
-    cmd.key.data = (char *)malloc(len);
-    cmd.key.len  = len;
-    memcpy(cmd.key.data, keyBuffer, len);
-
-    cmd.value.data = generateRandomString(1, KeyRangeMax, &len);
-    cmd.value.len  = len;
-
-    // 注意：原代码此处传的是 cmds 而非 &cmd，保持原逻辑
-    int res = request(fd, cmds, 1);
-
-    free(cmd.key.data);
-    free(cmd.value.data);
-
-    if (res == -1) {
-      free(cmds);
-      printf("Request fail\n");
-      return;
-    }
-  }
-
-  printf("    写入完成\n");
-  {
-    CMD dbSize  = {};
-    dbSize.type = DBSizeType;
-    request(fd, &dbSize, 1);
-  }
-
-  printf("[3] 触发服务器关闭（持久化写入磁盘）\n");
-  {
-    CMD cmd  = {};
-    cmd.type = ShutdownType;
-    request(fd, &cmd, 1);
-  }
-  printf("    按任意键继续，启动服务器后按回车...");
-  getchar();
+  TestErrorReport errors = {};
+  size_t written = 0, verified = 0;
+  int modeReady = 0, shutdownAccepted = 0, restarted = 0;
+  int verifyStarted = 0, passed = 0;
+  int fd = -1;
+  ValueSignature *signatures = NULL;
+  char ip[INET_ADDRSTRLEN] = {};
+  inet_ntop(AF_INET, &addr->sin_addr, ip, sizeof(ip));
 
   fd = creatConnectedFd(addr);
-  if (fd == -1)
-    return;
+  if (fd == -1) {
+    testReportObserved(&errors, "准备阶段：连接服务端", "TCP 连接成功",
+                       "连接失败");
+    goto report;
+  }
 
-  printf("[4] 从持久化文件验证数据...\n");
+  printf("[1] 配置持久化模式\n");
+  CMD modeCmd = {.type = rdb == 1 ? CloseAOFType : RunningAOFType};
+  if (testRunBatch(fd, &modeCmd, 1,
+                   rdb == 1 ? "配置 RDB 模式：CLOSEAOF"
+                            : "配置 AOF 模式：RUNAOF", 1, &errors) != 0)
+    goto finish;
+  modeReady = 1;
+  printf("    %s 模式已配置\n", rdb == 1 ? "RDB" : "AOF");
 
-  size_t success = 0;
-
-  for (size_t i = 0; i < batchSize; i++) {
-    for (size_t j = 0; j < (size_t)groupSize; j++) {
-      CMD *cmd = cmds + j;
-      memset(cmd, 0, sizeof(CMD));
-      cmd->type = GetType;
-      key--;
-      int len = snprintf(keyBuffer, 20, "%zu", key);
-
-      cmd->key.data = (char *)malloc(len);
-      cmd->key.len  = len;
-      memcpy(cmd->key.data, keyBuffer, len);
-    }
-
-    int res = request(fd, cmds, groupSize);
-
-    for (size_t j = 0; j < (size_t)groupSize; j++) {
-      CMD *cmd = cmds + j;
-      free(cmd->key.data);
-    }
-
-    if (res == -1) {
-      free(cmds);
-      printf("Request fail\n");
-      return;
-    } else if (res == 0) {
-      success += groupSize;
+  if (requestCount != 0) {
+    signatures = calloc(requestCount, sizeof(*signatures));
+    if (signatures == NULL) {
+      testReportObserved(&errors, "准备阶段：保存写入值指纹",
+                         "可为每个 key 保存长度和指纹", "内存分配失败");
+      goto finish;
     }
   }
 
-  for (size_t i = 0; i < onecSize; i++) {
-    CMD cmd  = {};
-    cmd.type = GetType;
-    key--;
-    int len = snprintf(keyBuffer, 20, "%zu", key);
-
-    cmd.key.data = (char *)malloc(len);
-    cmd.key.len  = len;
-    memcpy(cmd.key.data, keyBuffer, len);
-
-    int res = request(fd, cmds, 1);
-
-    free(cmd.key.data);
-
-    if (res == -1) {
-      free(cmds);
-      printf("Request fail\n");
-      return;
-    } else if (res == 0) {
-      success++;
+  srand((unsigned int)time(NULL));
+  printf("[2] 写入测试数据 %zu 条...\n", requestCount);
+  for (size_t offset = 0; offset < requestCount; offset += STORE_BATCH_SIZE) {
+    size_t count = requestCount - offset;
+    if (count > STORE_BATCH_SIZE)
+      count = STORE_BATCH_SIZE;
+    CMD cmds[STORE_BATCH_SIZE] = {};
+    int built = 1;
+    for (size_t j = 0; j < count; j++) {
+      if (makeStoreCommand(&cmds[j], SetType, offset + j) != 0) {
+        built = 0;
+        break;
+      }
     }
+    if (!built) {
+      testReportObserved(&errors, "写入测试数据：构造 SET",
+                         "可生成本批 key/value", "测试端格式化或内存分配失败");
+      freeStoreBatch(cmds, count);
+      goto finish;
+    }
+    for (size_t j = 0; j < count; j++) {
+      signatures[offset + j].len = cmds[j].value.len;
+      signatures[offset + j].hash =
+          testValueHash(cmds[j].value.data, cmds[j].value.len);
+    }
+    int result = testRunBatch(fd, cmds, (int)count, "写入测试数据：SET",
+                              offset / STORE_BATCH_SIZE + 1, &errors);
+    freeStoreBatch(cmds, count);
+    if (result != 0)
+      goto finish;
+    written += count;
   }
+  printf("    写入完成\n");
+  CMD dbSize = {.type = DBSizeType};
+  if (testRunBatch(fd, &dbSize, 1, "写入后：DBSIZE", 1, &errors) != 0)
+    goto finish;
 
-  printf("\n========== 持久化测试报告 ==========\n");
-  printf("持久化模式     : %s\n", rdb == 1 ? "RDB" : "AOF");
-  printf("写入数据条数   : %zu 条\n", requestCount);
-  printf("验证成功条数   : %zu 条\n", success);
-  printf("验证结果       : %s\n", success == requestCount ? "通过" : "失败");
-  printf("======================================\n");
-
-  free(cmds);
+  printf("[3] 触发服务器关闭（持久化写入磁盘）\n");
+  CMD shutdownCmd = {.type = ShutdownType};
+  if (testRunBatch(fd, &shutdownCmd, 1, "触发持久化：SHUTDOWN", 1,
+                   &errors) != 0)
+    goto finish;
+  shutdownAccepted = 1;
   close(fd);
+  fd = -1;
+
+  printf("    启动服务器后按回车继续...");
+  fflush(stdout);
+  getchar();
+  fd = creatConnectedFd(addr);
+  if (fd == -1) {
+    testReportObserved(&errors, "重启后：连接服务端", "TCP 连接成功",
+                       "连接失败，未执行数据验证");
+    goto report;
+  }
+  restarted = 1;
+
+  verifyStarted = 1;
+  printf("[4] 验证持久化后的 key 和 Value，共 %zu 条...\n", requestCount);
+  for (size_t offset = 0; offset < requestCount; offset += STORE_BATCH_SIZE) {
+    size_t count = requestCount - offset;
+    if (count > STORE_BATCH_SIZE)
+      count = STORE_BATCH_SIZE;
+    CMD cmds[STORE_BATCH_SIZE] = {};
+    int built = 1;
+    for (size_t j = 0; j < count; j++) {
+      size_t key = requestCount - 1 - (offset + j);
+      if (makeStoreCommand(&cmds[j], GetType, key) != 0) {
+        built = 0;
+        break;
+      }
+      cmds[j].compareValueHash = 1;
+      cmds[j].expectedValueLen = signatures[key].len;
+      cmds[j].expectedValueHash = signatures[key].hash;
+    }
+    if (!built) {
+      testReportObserved(&errors, "重启后验证：构造 GET",
+                         "可生成本批 key", "测试端格式化或内存分配失败");
+      freeStoreBatch(cmds, count);
+      goto finish;
+    }
+    int result = testRunBatch(fd, cmds, (int)count, "重启后验证：GET",
+                              offset / STORE_BATCH_SIZE + 1, &errors);
+    freeStoreBatch(cmds, count);
+    if (result != 0)
+      goto finish;
+    verified += count;
+  }
+  passed = 1;
+
+finish:
+  if (fd != -1)
+    close(fd);
+report:
+  printf("\n========== 持久化测试报告 ==========\n");
+  printf("服务端：%s:%u；模式：%s\n", ip,
+         (unsigned)ntohs(addr->sin_port), rdb == 1 ? "RDB" : "AOF");
+  printf("模式配置：%s；写入已确认通过：%zu/%zu\n",
+         modeReady ? "成功" : "失败或未执行", written, requestCount);
+  printf("关服命令：%s；重启后连接：%s\n",
+         shutdownAccepted ? "收到 OK" : "未完成",
+         restarted ? "成功" : "未完成");
+  printf("重启后数据校验：%s，已确认通过 %zu/%zu\n",
+         verifyStarted ? "已执行" : "未执行", verified, requestCount);
+  printf("最终结果：%s\n", passed && errors.count == 0 ? "通过" : "失败");
+  testReportPrint(&errors);
+  free(signatures);
 }

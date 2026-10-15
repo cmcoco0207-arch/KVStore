@@ -2,221 +2,215 @@
 
 #include <time.h>
 
-void memoryTest(struct sockaddr_in *addr, size_t startCount, size_t requestCount) {
+#define MEMORY_BATCH_SIZE 5
+
+static int makeMemoryCommand(CMD *cmd, CMDType type, size_t key,
+                             const CharP *expectedValue) {
+  char keyBuffer[32];
+  int keyLen = snprintf(keyBuffer, sizeof(keyBuffer), "%zu", key);
+  if (keyLen <= 0 || (size_t)keyLen >= sizeof(keyBuffer))
+    return -1;
+
+  *cmd = (CMD){.type = type};
+  cmd->key.data = malloc((size_t)keyLen);
+  if (cmd->key.data == NULL)
+    return -1;
+  cmd->key.len = (size_t)keyLen;
+  memcpy(cmd->key.data, keyBuffer, cmd->key.len);
+
+  if (type == SetType) {
+    int valueLen = 0;
+    cmd->value.data = generateRandomString(1, KeyRangeMax, &valueLen);
+    if (cmd->value.data == NULL)
+      return -1;
+    cmd->value.len = (size_t)valueLen;
+  } else if (type == GetType && expectedValue != NULL) {
+    cmd->value = *expectedValue; // 借用本批 SET 的期望值。
+  }
+  return 0;
+}
+
+static void freeMemoryBatch(CMD *cmds, size_t count) {
+  for (size_t i = 0; i < count; i++) {
+    free(cmds[i].key.data);
+    if (cmds[i].type == SetType)
+      free(cmds[i].value.data);
+    cmds[i] = (CMD){};
+  }
+}
+
+static void memoryAllocationError(TestErrorReport *report, const char *phase) {
+  testReportObserved(report, phase, "可构造并记录本批测试命令",
+                     "测试端格式化或内存分配失败");
+}
+
+void memoryTest(struct sockaddr_in *addr, size_t startCount,
+                size_t requestCount) {
+  TestErrorReport errors = {};
+  size_t filled = 0, mixed = 0, cleaned = 0;
+  size_t expectedCleanup = 0;
+  int stressStarted = 0, cleanupStarted = 0, passed = 0;
+  Vector_size_t appendKeys = {}, requestKeys = {};
+  char ip[INET_ADDRSTRLEN] = {};
+  inet_ntop(AF_INET, &addr->sin_addr, ip, sizeof(ip));
+
   int fd = creatConnectedFd(addr);
-  if (fd == -1)
-    return;
+  if (fd == -1) {
+    testReportObserved(&errors, "准备阶段：连接服务端", "TCP 连接成功",
+                       "连接失败");
+    goto report;
+  }
 
   printf("[1] 初始数据库状态\n");
-  {
-    CMD dbSize   = {};
-    dbSize.type  = DBSizeType;
-    request(fd, &dbSize, 1);
+  CMD dbSize = {.type = DBSizeType};
+  if (testRunBatch(fd, &dbSize, 1, "初始数据库状态：DBSIZE", 1, &errors) != 0)
+    goto finish;
+
+  if (vector_init(&appendKeys, startCount) != 0
+      || vector_init(&requestKeys, requestCount) != 0) {
+    memoryAllocationError(&errors, "准备阶段：记录测试 key");
+    goto finish;
   }
 
-  static int groupSize = 5;
   srand((unsigned int)time(NULL));
-
-  size_t key = 0;
-  char   keyBuffer[20] = {};
-
-  Vector_size_t appendKeys = {};
-  vector_init(&appendKeys, startCount);
-
-  CMD *cmds = (CMD *)malloc(sizeof(CMD) * groupSize);
-
-  size_t appendSize = startCount / groupSize;
+  size_t nextKey = 0;
   printf("[2] 填充初始数据 %zu 条...\n", startCount);
-  for (size_t i = 0; i < appendSize; i++) {
-    for (size_t j = 0; j < (size_t)groupSize; j++) {
-      CMD *cmd  = cmds + j;
-      cmd->type = SetType;
-
-      int len = snprintf(keyBuffer, 20, "%zu", key);
-      vector_push_back(&appendKeys, key);
-      key++;
-
-      cmd->key.data = (char *)malloc(len);
-      cmd->key.len  = len;
-      memcpy(cmd->key.data, keyBuffer, len);
-
-      cmd->value.data = generateRandomString(1, KeyRangeMax, &len);
-      cmd->value.len  = len;
-    }
-
-    int res = request(fd, cmds, groupSize);
-
-    for (size_t j = 0; j < (size_t)groupSize; j++) {
-      CMD *cmd = cmds + j;
-      free(cmd->key.data);
-      free(cmd->value.data);
-    }
-
-    if (res == -1) {
-      free(cmds);
-      printf("Request fail\n");
-      return;
-    }
-  }
-
-  printf("    填充完成\n");
-  {
-    CMD dbSize  = {};
-    dbSize.type = DBSizeType;
-    request(fd, &dbSize, 1);
-  }
-
-  printf("[3] 混合压力测试（SET/GET/DEL）%zu 条...\n", requestCount);
-  Vector_size_t requesKeys = {};
-  vector_init(&requesKeys, requestCount);
-
-  size_t requestSize = requestCount / groupSize;
-  for (size_t i = 0; i < requestSize; i++) {
-    memset(cmds, 0, sizeof(CMD) * groupSize);
-    int keyLen = 0;
-    for (size_t j = 0; j < (size_t)groupSize; j++) {
-      CMD *cmd = cmds + j;
-
-      if (j < 3) { // Set
-        cmd->type = SetType;
-        keyLen    = snprintf(keyBuffer, 20, "%zu", key);
-
-        cmd->key.data = (char *)malloc(keyLen);
-        cmd->key.len  = keyLen;
-        memcpy(cmd->key.data, keyBuffer, keyLen);
-
-        int len         = 0;
-        cmd->value.data = generateRandomString(1, KeyRangeMax, &len);
-        cmd->value.len  = len;
-        if (j != 2)
-          vector_push_back(&requesKeys, key);
-        key++;
-      } else {
-        if (j == 3)
-          cmd->type = GetType;
-        else
-          cmd->type = DelType;
-
-        cmd->key.data = (char *)malloc(keyLen);
-        cmd->key.len  = keyLen;
-        memcpy(cmd->key.data, keyBuffer, keyLen);
+  for (size_t offset = 0; offset < startCount; offset += MEMORY_BATCH_SIZE) {
+    size_t count = startCount - offset;
+    if (count > MEMORY_BATCH_SIZE)
+      count = MEMORY_BATCH_SIZE;
+    CMD cmds[MEMORY_BATCH_SIZE] = {};
+    int built = 1;
+    for (size_t j = 0; j < count; j++) {
+      if (makeMemoryCommand(&cmds[j], SetType, nextKey++, NULL) != 0) {
+        built = 0;
+        break;
       }
     }
-    int res = request(fd, cmds, groupSize);
-
-    for (size_t j = 0; j < (size_t)groupSize; j++) {
-      CMD *cmd = cmds + j;
-      free(cmd->key.data);
-      if (cmd->value.data != NULL)
-        free(cmd->value.data);
+    if (!built) {
+      memoryAllocationError(&errors, "填充初始数据");
+      freeMemoryBatch(cmds, count);
+      goto finish;
     }
-
-    if (res == -1) {
-      free(cmds);
-      printf("Request fail\n");
-      return;
+    int result = testRunBatch(fd, cmds, (int)count, "填充初始数据：SET",
+                              offset / MEMORY_BATCH_SIZE + 1, &errors);
+    if (result == 0) {
+      for (size_t j = 0; j < count; j++) {
+        if (vector_push_back(&appendKeys, offset + j) != 0) {
+          memoryAllocationError(&errors, "填充初始数据：记录 key");
+          result = -1;
+          break;
+        }
+      }
+      if (result == 0)
+        filled += count;
     }
+    freeMemoryBatch(cmds, count);
+    if (result != 0)
+      goto finish;
   }
+  printf("    填充完成\n");
+  if (testRunBatch(fd, &dbSize, 1, "填充后：DBSIZE", 1, &errors) != 0)
+    goto finish;
 
-  size_t delReqSize  = requesKeys.size / groupSize;
-  size_t singleSize  = requesKeys.size % groupSize;
-  size_t pos         = 0;
-  for (size_t i = 0; i < delReqSize; i++) {
-    for (size_t j = 0; j < (size_t)groupSize; j++) {
-      CMD   *cmd     = cmds + j;
-      cmd->type      = DelType;
-      size_t delKey  = vector_get(&requesKeys, pos);
-      pos++;
-      int len = snprintf(keyBuffer, 20, "%zu", delKey);
-
-      cmd->key.data = (char *)malloc(len);
-      cmd->key.len  = len;
-      memcpy(cmd->key.data, keyBuffer, len);
+  stressStarted = 1;
+  printf("[3] 混合压力测试（SET/GET/DEL）%zu 条...\n", requestCount);
+  for (size_t offset = 0; offset < requestCount; offset += MEMORY_BATCH_SIZE) {
+    size_t count = requestCount - offset;
+    if (count > MEMORY_BATCH_SIZE)
+      count = MEMORY_BATCH_SIZE;
+    CMD cmds[MEMORY_BATCH_SIZE] = {};
+    size_t keptKeys[2] = {};
+    int built = 1;
+    size_t lastSetKey = 0;
+    for (size_t j = 0; j < count; j++) {
+      if (j < 3) {
+        lastSetKey = nextKey++;
+        if (j < 2)
+          keptKeys[j] = lastSetKey;
+        built = makeMemoryCommand(&cmds[j], SetType, lastSetKey, NULL) == 0;
+      } else {
+        built = makeMemoryCommand(&cmds[j], j == 3 ? GetType : DelType,
+                                  lastSetKey,
+                                  j == 3 ? &cmds[2].value : NULL) == 0;
+      }
+      if (!built)
+        break;
     }
-
-    int res = request(fd, cmds, groupSize);
-    for (size_t j = 0; j < (size_t)groupSize; j++) {
-      CMD *cmd = cmds + j;
-      free(cmd->key.data);
+    if (!built) {
+      memoryAllocationError(&errors, "混合压力测试");
+      freeMemoryBatch(cmds, count);
+      goto finish;
     }
-    if (res == -1) {
-      free(cmds);
-      printf("Request fail\n");
-      return;
+    int result = testRunBatch(fd, cmds, (int)count, "混合压力：SET/GET/DEL",
+                              offset / MEMORY_BATCH_SIZE + 1, &errors);
+    if (result == 0) {
+      for (size_t j = 0; j < count && j < 2; j++) {
+        if (vector_push_back(&requestKeys, keptKeys[j]) != 0) {
+          memoryAllocationError(&errors, "混合压力测试：记录待清理 key");
+          result = -1;
+          break;
+        }
+      }
+      if (result == 0)
+        mixed += count;
     }
+    freeMemoryBatch(cmds, count);
+    if (result != 0)
+      goto finish;
   }
-
-  for (size_t i = 0; i < singleSize; i++) {
-    CMD    cmd    = {};
-    cmd.type      = DelType;
-    size_t delKey = vector_get(&requesKeys, pos);
-    pos++;
-    int len = snprintf(keyBuffer, 20, "%zu", delKey);
-
-    cmd.key.data = (char *)malloc(len);
-    cmd.key.len  = len;
-    memcpy(cmd.key.data, keyBuffer, len);
-
-    int res = request(fd, &cmd, 1);
-    free(cmd.key.data);
-    if (res == -1) {
-      free(cmds);
-      printf("Request fail\n");
-      return;
-    }
-  }
-  vector_free(&requesKeys);
-
   printf("    压力测试完成\n");
-  {
-    CMD dbSize  = {};
-    dbSize.type = DBSizeType;
-    request(fd, &dbSize, 1);
-  }
+  if (testRunBatch(fd, &dbSize, 1, "压力测试后：DBSIZE", 1, &errors) != 0)
+    goto finish;
 
-  printf("[4] 清理测试数据...\n");
-  size_t delKey = 0;
-  pos           = 0;
-  for (size_t i = 0; i < appendSize; i++) {
-    memset(cmds, 0, sizeof(CMD) * groupSize);
-    for (size_t j = 0; j < (size_t)groupSize; j++) {
-      CMD *cmd  = cmds + j;
-      cmd->type = DelType;
-      delKey    = vector_get(&appendKeys, pos);
-      pos++;
-      int len = snprintf(keyBuffer, 20, "%zu", delKey);
-
-      cmd->key.data = (char *)malloc(len);
-      cmd->key.len  = len;
-      memcpy(cmd->key.data, keyBuffer, len);
+  cleanupStarted = 1;
+  expectedCleanup = requestKeys.size + appendKeys.size;
+  printf("[4] 清理测试数据 %zu 条...\n", expectedCleanup);
+  for (size_t pool = 0; pool < 2; pool++) {
+    Vector_size_t *keys = pool == 0 ? &requestKeys : &appendKeys;
+    for (size_t offset = 0; offset < keys->size; offset += MEMORY_BATCH_SIZE) {
+      size_t count = keys->size - offset;
+      if (count > MEMORY_BATCH_SIZE)
+        count = MEMORY_BATCH_SIZE;
+      CMD cmds[MEMORY_BATCH_SIZE] = {};
+      int built = 1;
+      for (size_t j = 0; j < count; j++) {
+        if (makeMemoryCommand(&cmds[j], DelType,
+                              vector_get(keys, offset + j), NULL) != 0) {
+          built = 0;
+          break;
+        }
+      }
+      if (!built) {
+        memoryAllocationError(&errors, "清理测试数据");
+        freeMemoryBatch(cmds, count);
+        goto finish;
+      }
+      int result = testRunBatch(fd, cmds, (int)count, "清理测试数据：DEL",
+                                offset / MEMORY_BATCH_SIZE + 1, &errors);
+      freeMemoryBatch(cmds, count);
+      if (result != 0)
+        goto finish;
+      cleaned += count;
     }
-
-    int res = request(fd, cmds, groupSize);
-    for (size_t j = 0; j < (size_t)groupSize; j++) {
-      CMD *cmd = cmds + j;
-      free(cmd->key.data);
-    }
-
-    if (res == -1) {
-      free(cmds);
-      printf("Request fail\n");
-      return;
-    }
   }
+  if (testRunBatch(fd, &dbSize, 1, "清理后：DBSIZE", 1, &errors) != 0)
+    goto finish;
+  passed = 1;
 
-  {
-    CMD dbSize  = {};
-    dbSize.type = DBSizeType;
-    request(fd, &dbSize, 1);
-  }
-
-  printf("\n========== 内存压力测试报告 ==========\n");
-  printf("初始数据填充   : %zu 条\n", startCount);
-  printf("混合压力请求   : %zu 条\n", requestCount);
-  printf("测试状态       : 完成\n");
-  printf("======================================\n");
-
-  vector_free(&appendKeys);
-  free(cmds);
+finish:
   close(fd);
+report:
+  printf("\n========== 内存压力测试报告 ==========\n");
+  printf("服务端：%s:%u\n", ip, (unsigned)ntohs(addr->sin_port));
+  printf("初始数据填充：已确认通过 %zu/%zu\n", filled, startCount);
+  printf("混合压力请求：%s，已确认通过 %zu/%zu\n",
+         stressStarted ? "已执行" : "未执行", mixed, requestCount);
+  printf("测试数据清理：%s，已确认通过 %zu/%zu\n",
+         cleanupStarted ? "已执行" : "未执行", cleaned,
+         cleanupStarted ? expectedCleanup : 0);
+  printf("最终结果：%s\n", passed && errors.count == 0 ? "通过" : "失败");
+  testReportPrint(&errors);
+  vector_free(&requestKeys);
+  vector_free(&appendKeys);
 }

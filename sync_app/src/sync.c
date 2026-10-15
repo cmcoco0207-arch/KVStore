@@ -1,4 +1,5 @@
 #include "../include/sync.h"
+#include "kvlog.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -169,6 +170,11 @@ static void disableDev(int index, const char *reason) {
   if (reason != NULL) {
     fprintf(stderr, "Disable slave %d: %s\n",
             g_syncDevs[index].devId, reason);
+    log_error("bypass disabled slot=%d handle=%d fd=%d queued=%zu pending_replies=%zu reason=%s",
+              index, g_syncDevs[index].devId, g_devArray[index].fd,
+              g_devArray[index].enable == 1
+                  ? syncQueueLength(&g_devArray[index].sendQueue) : 0,
+              g_devArray[index].pendingACK, reason);
   }
 
   if (g_syncTool.updateDevState(&g_syncDevs[index]) != 0) {
@@ -205,6 +211,8 @@ static int updateDevArray() {
 
     if (fd < 0) {
       fprintf(stderr, "Failed to connect to slave %d\n", syncDev->devId);
+      log_error("bypass connect failed slot=%d handle=%d port=%d errno=%d",
+                i, syncDev->devId, syncDev->port, errno);
       if (g_syncTool.updateDevState(syncDev) != 0) {
         fprintf(stderr, "Failed to clear slave %d: %s\n",
                 syncDev->devId, strerror(errno));
@@ -228,6 +236,8 @@ static int updateDevArray() {
       dev->pendingACK = 0;
       dev->recvBuffer = NULL;
       dev->recvBufferLen = 0;
+      log_info("bypass connected slot=%d handle=%d port=%d fd=%d",
+               i, dev->devId, syncDev->port, fd);
     }
   }
 
@@ -332,6 +342,8 @@ int handleEventCB(void *ctx, void *data, size_t size) {
   // 验证传入的data是否完整
   if (keyLen > size - sizeof(SyncEvent)) {
     fprintf(stderr, "Captured erroneous data\n");
+    log_error("captured event invalid key_len=%zu event_bytes=%zu", keyLen,
+              size);
     return 0;
   }
 
@@ -347,15 +359,18 @@ int handleEventCB(void *ctx, void *data, size_t size) {
   cmd.opr = hdr->type;
   cmd.keyLen = keyLen;
   cmd.valueLen = valueLen;
+  memcpy(cmd.targetDevId, hdr->targetDevId, sizeof(cmd.targetDevId));
   cmd.key = key;
   cmd.value = value;
 
   if (queueEnqueue(&g_syncTool.cmdQueue, &cmd) != 0) {
     free(cmd.key);
     free(cmd.value);
-    atomic_store_explicit(&g_syncTool.cmdQueueOverflow, true,
-                          memory_order_release);
-    fprintf(stderr, "Sync command queue is full, replication is invalid\n");
+    if (!atomic_exchange_explicit(&g_syncTool.cmdQueueOverflow, true,
+                                  memory_order_acq_rel)) {
+      fprintf(stderr, "Sync command queue is full, replication is invalid\n");
+      log_error("captured command queue full capacity=%u", SyncQueueSize);
+    }
   }
 
   pthread_mutex_lock(&g_syncTool.mutex);
@@ -724,6 +739,8 @@ static void syncData() {
         if (replyCount > dev->pendingACK) {
           fprintf(stderr, "Slave %d returned too many responses\n",
                   g_syncDevs[i].devId);
+          log_error("bypass reply count mismatch slot=%d handle=%d replies=%zu pending=%zu",
+                    i, g_syncDevs[i].devId, replyCount, dev->pendingACK);
           recvFailed = 1;
         } else {
           dev->pendingACK -= replyCount;
@@ -745,6 +762,8 @@ static void syncData() {
         if (errorCount != 0) {
           fprintf(stderr, "Slave %d returned %zu error responses\n",
                   g_syncDevs[i].devId, errorCount);
+          log_error("bypass error replies slot=%d handle=%d errors=%zu replies=%zu",
+                    i, g_syncDevs[i].devId, errorCount, replyCount);
           recvFailed = 1;
         }
       }
@@ -859,23 +878,45 @@ static void *doRun(void *arg) {
   int exit = 0;
   int syncCount = 0;
   int res = 0;
-  int vaildDevCount = 0;
 
   while (1) {
     SyncCMD cmd = {};
     syncCount = 0;
 
-    vaildDevCount = updateDevArray(); // 查询可用的从机信息
+    updateDevArray(); // 查询可用的从机信息
 
     while (queueDequeue(&g_syncTool.cmdQueue, &cmd) == 0) {
+      // 事件可能在本轮查询 map 之后才入队；按捕获时的目标及时建立连接。
+      int needsUpdate = 0;
+      for (int i = 0; i < SyncSlaveDevSize; i++) {
+        if (cmd.targetDevId[i] > 0
+            && (g_devArray[i].enable != 1
+                || g_devArray[i].devId != cmd.targetDevId[i])) {
+          needsUpdate = 1;
+          break;
+        }
+      }
+      if (needsUpdate)
+        updateDevArray();
+
+      int targetCount = 0;
+      for (int i = 0; i < SyncSlaveDevSize; i++) {
+        if (cmd.targetDevId[i] > 0 && g_devArray[i].enable == 1
+            && g_devArray[i].devId == cmd.targetDevId[i])
+          targetCount++;
+      }
+      if (targetCount == 0) {
+        free(cmd.key);
+        free(cmd.value);
+        continue;
+      }
+
       if (cmd.valueLen == VALUE_OVERSIZED_FLAG
           && cmd.opr == 1) { // SET 操作但没有 value，查询 value
-        if (vaildDevCount <= 0) {
-          continue;//没从从机的时候不查询，降低主机压力
-        }
         // 查询 value
         if (queryValue(&cmd) != 0) {
           fprintf(stderr, "Query value failed\n");
+          log_error("oversized value query failed key_len=%zu", cmd.keyLen);
           free(cmd.key);
           if (cmd.value)
             free(cmd.value);
@@ -883,11 +924,6 @@ static void *doRun(void *arg) {
         }
       }
 
-      if (vaildDevCount <= 0) {
-        free(cmd.key);
-        free(cmd.value);
-        continue;
-      }
       // 发送命令
 
       // 转换为Resp
@@ -896,6 +932,8 @@ static void *doRun(void *arg) {
       res = syncCMDToString(&cmd, &buffer, &bufferLen);
       if (res != 0 || buffer == NULL) {
         fprintf(stderr, "Failed to convert SyncCMD to string\n");
+        log_error("bypass command serialization failed opr=%u key_len=%zu value_len=%zu",
+                  cmd.opr, cmd.keyLen, cmd.valueLen);
         free(cmd.key);
         free(cmd.value);
         continue;
@@ -904,7 +942,8 @@ static void *doRun(void *arg) {
       // 向有效的从机发送命令
       for (int i = 0; i < SyncSlaveDevSize; i++) {
         SyncDevEle *dev = &g_devArray[i];
-        if (dev->enable == 1) {
+        if (cmd.targetDevId[i] > 0 && dev->enable == 1
+            && dev->devId == cmd.targetDevId[i]) {
           Buffer sendBuffer = {
               .buf = (char *)malloc(bufferLen),
               .len = bufferLen,
