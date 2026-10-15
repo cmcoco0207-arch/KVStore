@@ -9,6 +9,8 @@ MemPool kv_memPool = {};
 
 void* kvs_malloc(size_t size) {
 
+return malloc(size);
+
 #ifdef JEMALLOC
 	return malloc(size);
 #endif // JEMALLOC
@@ -16,6 +18,8 @@ void* kvs_malloc(size_t size) {
 }
 
 void kvs_free(void* ptr) {
+	return free(ptr);
+
 #ifdef JEMALLOC
 	return free(ptr);
 #endif // JEMALLOC
