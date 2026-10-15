@@ -1,21 +1,22 @@
 # KVStore
 
-KVStore 是一个使用 C11 编写的类 Redis 键值存储学习项目，用于探索网络事件处理、存储数据结构、数据持久化和主从同步的实现。
+KVStore 是一个使用 C11 编写的类 Redis 键值存储项目。
 
 项目包含 KV 服务端、基于 eBPF 的同步辅助程序，以及内存压力、持久化和主从同步测试工具。
 
 ## 功能特点
 
-| 模块 | 主要内容 |
-| --- | --- |
-| 基础操作 | 键值写入、读取、删除、存在性判断及键数量查询 |
-| 存储引擎 | 可通过配置选择红黑树、哈希表或跳表 |
-| 网络通信 | 基于 epoll 的 Reactor 模型，使用 RESP 编码请求和响应 |
-| 快照持久化 | 通过子进程生成快照，启动时加载快照数据 |
-| AOF 模块 | 日志队列、异步写入和 AOF 管理命令，使用 liburing |
-| 主从同步 | 快照全量同步、切换期间的写操作缓存，以及建立主从关系后的实时同步 |
+
+| 模块          | 主要内容                                                          |
+| ------------- | ----------------------------------------------------------------- |
+| 基础操作      | 键值写入、读取、删除、存在性判断及键数量查询                      |
+| 存储引擎      | 可通过配置选择红黑树、哈希表或跳表                                |
+| 网络通信      | 基于 epoll 的 Reactor 模型，使用 RESP 编码请求和响应              |
+| 快照持久化    | 通过子进程生成快照，启动时加载快照数据                            |
+| AOF 模块      | 日志队列、异步写入和 AOF 管理命令，使用 liburing                  |
+| 主从同步      | 快照全量同步、切换期间的写操作缓存，以及建立主从关系后的实时同步  |
 | eBPF 辅助同步 | 使用 uprobe 捕获修改操作，通过 BPF ring buffer 将事件交给同步程序 |
-| 内存管理 | 内存池及可选的 jemalloc 接入 |
+| 内存管理      | 内存池及可选的 jemalloc 接入                                      |
 
 红黑树、哈希表和跳表是底层存储引擎的选择，对外提供统一的 KV 命令接口。
 
@@ -38,12 +39,9 @@ sudo apt update
 sudo apt install build-essential clang cmake liburing-dev libbpf-dev libelf-dev zlib1g-dev redis-tools
 ```
 
-### 获取源码并编译
+### 编译
 
 ```bash
-git clone https://github.com/cmcoco0207-arch/KVStore.git
-cd KVStore
-
 cmake -S . -B build \
   -DCMAKE_BUILD_TYPE=Debug \
   -DCMAKE_C_COMPILER=clang \
@@ -62,6 +60,14 @@ bin/debug/
 
 `kvstore_server` 和 `kvstore_sync` 需要放在同一目录。若使用 `Release` 构建，输出目录为 `bin/release/`。
 
+编译完成后，为同步辅助程序授予加载 BPF 程序和挂载 uprobe 所需的权限：
+
+```bash
+sudo setcap cap_bpf,cap_perfmon,cap_sys_ptrace=ep kvstore_sync
+```
+
+以上路径对应本机的 Debug 构建；若仓库位于其他目录，或构建的是 Release 版本，请相应替换可执行文件路径。每次重新编译 `kvstore_sync` 后都需要重新执行 `setcap`。
+
 ### 准备运行环境
 
 以下示例使用 `sudo` 启动服务端及其同步子进程，以便加载 BPF 程序、挂载 uprobe 和访问 BPF map。
@@ -78,11 +84,21 @@ findmnt -t bpf /sys/fs/bpf
 sudo mount -t bpf bpf /sys/fs/bpf
 ```
 
-创建程序使用的 map 固定目录：
+创建程序固定 BPF map 所需的目录（服务端使用 `/sys/fs/bpf/kvstore/sync_app_...` 路径）：
 
 ```bash
 sudo mkdir -p /sys/fs/bpf/kvstore
 ```
+
+如果不使用 root，而是以普通用户 `user` 启动服务端，还需要让该用户能进入 bpffs 并在目录中创建 BPF map：
+
+```bash
+sudo chmod 711 /sys/fs/bpf
+sudo mkdir -p /sys/fs/bpf/kvstore
+sudo chown user:user /sys/fs/bpf/kvstore
+```
+
+使用其他账户时，请把 `cao:cao` 替换为实际的用户名和用户组。完成后，按下一节创建配置，并在启动命令中去掉 `sudo`。
 
 ### 创建配置并启动
 
@@ -106,6 +122,12 @@ sudo ../../bin/debug/kvstore_server server.conf
 该配置使用红黑树存储，在 `8000` 端口提供服务，并在启动时查找当前运行目录下最新的快照文件。首次运行时没有快照，会从空数据库开始。
 
 快照和 AOF 文件写入进程的当前工作目录。多个实例应使用不同的运行目录和监听端口。
+
+主服务和同步辅助程序的诊断日志默认分别写入
+`/tmp/kvstore-logs/kvstore_server_<端口>_<PID>.log` 和
+`/tmp/kvstore-logs/kvstore_sync_<端口>_<PID>.log`。可在启动前设置
+`KVSTORE_LOG_DIR` 指定日志目录。日志只记录同步阶段、连接和异常摘要，
+不逐条记录业务 SET/DEL；文件打开失败时退回标准错误输出。
 
 ### 执行基本命令
 
@@ -137,21 +159,22 @@ redis-cli -h 127.0.0.1 -p 8000 SHUTDOWN
 
 ### 常用命令
 
-| 命令 | 用法 | 说明 |
-| --- | --- | --- |
-| `SET` | `SET key value` | 写入键值，成功返回 `OK` |
-| `GET` | `GET key` | 读取值；未找到时返回字符串 `-1` |
-| `DEL` | `DEL key` | 删除键，成功返回 `1`，失败返回 `0` |
-| `EXIST` | `EXIST key` | 判断键是否存在，存在返回 `1`，否则返回 `0` |
-| `DBSIZE` | `DBSIZE` | 返回当前键数量 |
-| `FLUSHALL` | `FLUSHALL` | 清空当前实例的数据 |
-| `BGSAVE` | `BGSAVE` | 触发后台快照保存 |
-| `SHUTDOWN` | `SHUTDOWN` | 触发快照保存并关闭服务端 |
-| `RUNAOF` | `RUNAOF` | 启动 AOF 模块 |
-| `CLOSEAOF` | `CLOSEAOF` | 关闭 AOF 模块 |
-| `AOFSTATUS` | `AOFSTATUS` | 查询 AOF 状态，返回 `Running` 或 `Closed` |
-| `REPLICAOF` | `REPLICAOF ip port` | 连接指定主机并切换为从机 |
-| `REPLICAOF` | `REPLICAOF NO ONE` | 解除主从关系并切换为主机 |
+
+| 命令        | 用法                | 说明                                      |
+| ----------- | ------------------- | ----------------------------------------- |
+| `SET`       | `SET key value`     | 写入键值，成功返回`OK`                    |
+| `GET`       | `GET key`           | 读取值；未找到时返回字符串`-1`            |
+| `DEL`       | `DEL key`           | 删除键，成功返回`1`，失败返回 `0`         |
+| `EXIST`     | `EXIST key`         | 判断键是否存在，存在返回`1`，否则返回 `0` |
+| `DBSIZE`    | `DBSIZE`            | 返回当前键数量                            |
+| `FLUSHALL`  | `FLUSHALL`          | 清空当前实例的数据                        |
+| `BGSAVE`    | `BGSAVE`            | 触发后台快照保存                          |
+| `SHUTDOWN`  | `SHUTDOWN`          | 触发快照保存并关闭服务端                  |
+| `RUNAOF`    | `RUNAOF`            | 启动 AOF 模块                             |
+| `CLOSEAOF`  | `CLOSEAOF`          | 关闭 AOF 模块                             |
+| `AOFSTATUS` | `AOFSTATUS`         | 查询 AOF 状态，返回`Running` 或 `Closed`  |
+| `REPLICAOF` | `REPLICAOF ip port` | 连接指定主机并切换为从机                  |
+| `REPLICAOF` | `REPLICAOF NO ONE`  | 解除主从关系并切换为主机                  |
 
 命令定义见 [command.h](server_app/include/command.h)，执行逻辑见 [kvstore.c](server_app/src/kvstore.c)。
 
@@ -159,14 +182,15 @@ redis-cli -h 127.0.0.1 -p 8000 SHUTDOWN
 
 服务端接收一个配置文件路径参数，文件使用 `key = value` 格式，不需要 INI 分节。
 
-| 配置项 | 默认值 | 含义 |
-| --- | --- | --- |
-| `startPort` | `8000` | 起始监听端口 |
-| `portCount` | `10` | 连续监听的端口数量；快速开始中设为 `1` |
-| `netMode` | `0` | 网络模式配置字段；当前实际入口由编译期 `NETWORK_SELECT` 决定，使用 Reactor |
-| `structure` | `0` | 存储引擎：`0` 红黑树、`1` 哈希表、`2` 跳表 |
-| `aof` | `0` | AOF 开关：`0` 关闭、`1` 开启 |
-| `kvdb` | 未设置 | 启动时加载的数据文件，未设置时不加载 |
+
+| 配置项      | 默认值 | 含义                                                                      |
+| ----------- | ------ | ------------------------------------------------------------------------- |
+| `startPort` | `8000` | 起始监听端口                                                              |
+| `portCount` | `10`   | 连续监听的端口数量；快速开始中设为`1`                                     |
+| `netMode`   | `0`    | 网络模式配置字段；当前实际入口由编译期`NETWORK_SELECT` 决定，使用 Reactor |
+| `structure` | `0`    | 存储引擎：`0` 红黑树、`1` 哈希表、`2` 跳表                                |
+| `aof`       | `0`    | AOF 开关：`0` 关闭、`1` 开启                                              |
+| `kvdb`      | 未设置 | 启动时加载的数据文件，未设置时不加载                                      |
 
 `kvdb` 支持以下取值：
 
@@ -250,11 +274,12 @@ KVStore/
 
 运行前需要启动对应的服务端实例，并根据实际地址修改测试配置。仓库中的 `test.ini` 默认使用 `mode = 3`，即主从同步测试。
 
-| `[common]` 中的 `mode` | 测试内容 | 对应配置节 |
-| --- | --- | --- |
-| `1` | 初始数据填充及混合 `SET` / `GET` / `DEL` 压力测试 | `[memory]` |
-| `2` | 写入数据、关闭服务端、重启后读取持久化数据 | `[store]` |
-| `3` | 全量同步、切换期间增量同步及实时同步验证 | `[sync]` |
+
+| `[common]` 中的 `mode` | 测试内容                                         | 对应配置节 |
+| ---------------------- | ------------------------------------------------ | ---------- |
+| `1`                    | 初始数据填充及混合`SET` / `GET` / `DEL` 压力测试 | `[memory]` |
+| `2`                    | 写入数据、关闭服务端、重启后读取持久化数据       | `[store]`  |
+| `3`                    | 全量同步、切换期间增量同步及实时同步验证         | `[sync]`   |
 
 测试会写入或删除数据，主从同步测试会执行 `FLUSHALL`，请使用独立测试实例。
 
