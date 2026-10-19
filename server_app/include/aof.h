@@ -35,9 +35,12 @@ typedef struct AOFTool
 	pthread_cond_t cond;  
 	pthread_mutex_t mutex;
 	int flag;
+	int failed;
 }AOFTool;
 
 int creatAOFTool(AOFTool* aofTool, char* fileName, size_t queueSize);
-void destroyAOFTool(AOFTool* aofTool);
+// 排空队列并同步文件；任一日志写入或 fsync 失败时返回 -1。
+int destroyAOFTool(AOFTool* aofTool);
 
-void appendLog(AOFTool* aofTool, AOFLog* log);
+// 成功后由 AOF 线程接管 log->buffer；失败时仍由调用方释放。
+int appendLog(AOFTool* aofTool, AOFLog* log);

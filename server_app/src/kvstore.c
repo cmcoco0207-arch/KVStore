@@ -383,15 +383,18 @@ static void launchUDS() {
   }
 }
 
-static void initAOFTool() {
+static int initAOFTool() {
   struct timeval tv;
   gettimeofday(&tv, NULL);
   long long currentTime = (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
   char fileName[32] = {};
   int size = sprintf(fileName, "%lld", currentTime);
   strcpy(fileName + size, ".aof.kv");
-  if (creatAOFTool(&g_aofTool, fileName, 128) != 0)
+  if (creatAOFTool(&g_aofTool, fileName, 128) != 0) {
     printf("Create AOF tool fail\n");
+    return -1;
+  }
+  return 0;
 }
 
 // 清空存储引擎
@@ -524,7 +527,7 @@ static int doRDB() {
   exit(0);
 }
 
-static void exitKVStore() {
+static int exitKVStore() {
   if (_config.grade == eSlaver) {
     kvs_free(_config.mainIP);
     _config.mainIP = NULL;
@@ -532,10 +535,11 @@ static void exitKVStore() {
 
   int pid = doRDB();
   if (pid <= 0)
-    return;
+    return -1;
 
+  int aofResult = 0;
   if (_config.aofStatus == 1) {
-    destroyAOFTool(&g_aofTool);
+    aofResult = destroyAOFTool(&g_aofTool);
     memset(&g_aofTool, 0, sizeof(AOFTool));
   }
 
@@ -546,6 +550,7 @@ static void exitKVStore() {
       usleep(100000);
   }
   printf("Exit\n");
+  return aofResult;
 }
 
 // SET Key Value
@@ -1218,9 +1223,14 @@ static int doCMD(ProtocolCMD *cmd, CharP *reply) {
       inputSlaveDevCopyBuffer(cmd);
     }
     if (ret == 0 && _config.aofStatus == 1) {
-      // AOFLog log = {};
-      // if (serializeProtocolCMD(cmd, &log.buffer, &log.size) == 0)
-      //   appendLog(&g_aofTool, &log);
+      AOFLog log = {};
+      if (serializeProtocolCMD(cmd, &log.buffer, &log.size) != 0 ||
+          appendLog(&g_aofTool, &log) != 0) {
+        free(log.buffer);
+        log_error("AOF SET append failed key_len=%d value_len=%d",
+                  cmd->keyLen, cmd->valueLen);
+        ret = eOprError;
+      }
     }
   } break;
   case eCmdGet: {
@@ -1237,22 +1247,27 @@ static int doCMD(ProtocolCMD *cmd, CharP *reply) {
     if (ret == 0) {
       inputSlaveDevCopyBuffer(cmd);
     }
-    // if (ret == 0 && _config.aofStatus == 1) {
-    //   AOFLog log = {};
-    //   if (serializeProtocolCMD(cmd, &log.buffer, &log.size))
-    //     appendLog(&g_aofTool, &log);
-    // }
+    if (ret == 0 && _config.aofStatus == 1) {
+      AOFLog log = {};
+      if (serializeProtocolCMD(cmd, &log.buffer, &log.size) != 0 ||
+          appendLog(&g_aofTool, &log) != 0) {
+        free(log.buffer);
+        log_error("AOF DEL append failed key_len=%d", cmd->keyLen);
+        ret = eOprError;
+      }
+    }
   } break;
   case eCmdExist:
     ret = kvExist(&key);
     break;
   case eCmdBGSave:
   case eCmdShutdown: {
-    if (cmd->type == eCmdBGSave)
+    if (cmd->type == eCmdBGSave) {
       doRDB();
-    else
-      exitKVStore();
-    ret = 0;
+      ret = 0;
+    } else {
+      ret = exitKVStore();
+    }
   } break;
   case eCmdFlushAll: {
     clearEngine();
@@ -1273,15 +1288,17 @@ static int doCMD(ProtocolCMD *cmd, CharP *reply) {
   case eCmdRunAOF: {
     ret = 0;
     if (_config.aofStatus != 1) {
-      _config.aofStatus = 1;
-      initAOFTool();
+      if (initAOFTool() == 0)
+        _config.aofStatus = 1;
+      else
+        ret = eOprError;
     }
     printf("Run AOF\n");
   } break;
   case eCmdCloseAOF: {
     ret = 0;
     if (_config.aofStatus != 0) {
-      destroyAOFTool(&g_aofTool);
+      ret = destroyAOFTool(&g_aofTool);
       memset(&g_aofTool, 0, sizeof(AOFTool));
       _config.aofStatus = 0;
     }
@@ -1519,7 +1536,7 @@ static void buildReply(ProtocolCMD *cmd, Resp *reply, CharP *resMsg, int ret) {
     if (ret == 0)
       respSetString(reply, "OK");
     else
-      respSetError(reply, "ERR", "SET FAIL");
+      respSetError(reply, "ERR", "Command failed");
     break;
   case eCmdPSyncDisconnect:
     if (ret == 0)
@@ -1528,6 +1545,11 @@ static void buildReply(ProtocolCMD *cmd, Resp *reply, CharP *resMsg, int ret) {
       respSetError(reply, "ERR", "Failed to disconnect replica");
     break;
   case eCmdDel:
+    if (ret == eOprError)
+      respSetError(reply, "ERR", "DEL failed");
+    else
+      respSetInteger(reply, ret == 0 ? 1 : 0);
+    break;
   case eCmdExist:
     respSetInteger(reply, ret == 0 ? 1 : 0);
     break;
@@ -1685,7 +1707,10 @@ static int init_kvengine(void) {
 
   while (_config.aofStatus == 1) {
     memset(&g_aofTool, 0, sizeof(AOFTool));
-    initAOFTool();
+    if (initAOFTool() != 0) {
+      fprintf(stderr, "AOF initialization failed\n");
+      exit(1);
+    }
     break;
   }
 
