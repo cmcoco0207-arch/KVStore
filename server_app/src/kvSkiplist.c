@@ -138,7 +138,7 @@ int skipListDel(SkipList* sl, CharP* key) {
 }
 
 int skipListExist(SkipList* sl, CharP* key) {
-	return skipListGet(sl, key) != NULL;
+	return skipListGet(sl, key) != NULL ? eNoError : eNotExist;
 }
 
 int skipListCount(SkipList* sl) {
