@@ -2,9 +2,12 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #define URingQueueSize 128
+#define AOF_BATCH_MAX_LOGS 32
+#define AOF_BATCH_MAX_BYTES (256 * 1024)
 
 // 向上对齐为2的次幂
 static size_t alignUpper(size_t n)
@@ -76,18 +79,27 @@ static int queueDequeue(AOFQueue *queue, AOFLog *data)
 	return 0;
 }
 
-static int writeLog(AOFTool *aofTool, const AOFLog *log)
+static int writeBatch(AOFTool *aofTool, const AOFLog *logs, size_t count)
 {
-	size_t written = 0;
-	while (written < log->size)
+	struct iovec iov[AOF_BATCH_MAX_LOGS];
+	for (size_t i = 0; i < count; i++) {
+		iov[i].iov_base = logs[i].buffer;
+		iov[i].iov_len = logs[i].size;
+	}
+
+	size_t first = 0;
+	while (first < count)
 	{
+		while (first < count && iov[first].iov_len == 0)
+			first++;
+		if (first == count)
+			break;
+
 		struct io_uring_sqe *sqe = io_uring_get_sqe(&aofTool->ring);
 		if (sqe == NULL)
 			return -EIO;
-		size_t remaining = log->size - written;
-		unsigned int length = remaining > UINT32_MAX ? UINT32_MAX : (unsigned int)remaining;
-		io_uring_prep_write(sqe, aofTool->logFd, log->buffer + written,
-		                    length, (__u64)-1);
+		io_uring_prep_writev(sqe, aofTool->logFd, &iov[first],
+		                     (unsigned int)(count - first), (__u64)-1);
 		int submitted = io_uring_submit(&aofTool->ring);
 		if (submitted != 1)
 			return submitted < 0 ? submitted : -EIO;
@@ -101,9 +113,22 @@ static int writeLog(AOFTool *aofTool, const AOFLog *log)
 			return result;
 		result = cqe->res;
 		io_uring_cqe_seen(&aofTool->ring, cqe);
-		if (result <= 0 || (size_t)result > remaining)
+		if (result <= 0)
 			return result < 0 ? result : -EIO;
-		written += (size_t)result;
+
+		size_t written = (size_t)result;
+		while (written > 0 && first < count) {
+			if (written < iov[first].iov_len) {
+				iov[first].iov_base = (char *)iov[first].iov_base + written;
+				iov[first].iov_len -= written;
+				written = 0;
+			} else {
+				written -= iov[first].iov_len;
+				first++;
+			}
+		}
+		if (written != 0)
+			return -EIO;
 	}
 	return 0;
 }
@@ -113,13 +138,31 @@ static void *doRun(void *arg)
 	AOFTool *aofTool = (AOFTool *)arg;
 	for (;;)
 	{
-		AOFLog log = {};
+		AOFLog logs[AOF_BATCH_MAX_LOGS] = {};
+		size_t count = 0;
+		size_t bytes = 0;
 		pthread_mutex_lock(&aofTool->mutex);
 		while (atomic_load_explicit(&aofTool->aofQueue.head, memory_order_relaxed) ==
 		       atomic_load_explicit(&aofTool->aofQueue.tail, memory_order_relaxed) &&
 		       aofTool->flag != 2)
 			pthread_cond_wait(&aofTool->cond, &aofTool->mutex);
-		if (queueDequeue(&aofTool->aofQueue, &log) != 0)
+		while (count < AOF_BATCH_MAX_LOGS) {
+			size_t head = atomic_load_explicit(&aofTool->aofQueue.head,
+			                                   memory_order_relaxed);
+			size_t tail = atomic_load_explicit(&aofTool->aofQueue.tail,
+			                                   memory_order_relaxed);
+			if (head == tail)
+				break;
+			AOFLog *next = &aofTool->aofQueue.buffer[head & aofTool->aofQueue.mask];
+			if (count > 0 && next->size > AOF_BATCH_MAX_BYTES - bytes)
+				break;
+			if (queueDequeue(&aofTool->aofQueue, &logs[count]) != 0)
+				break;
+			bytes += logs[count++].size;
+			if (bytes >= AOF_BATCH_MAX_BYTES)
+				break;
+		}
+		if (count == 0)
 		{
 			pthread_mutex_unlock(&aofTool->mutex);
 			break;
@@ -127,14 +170,16 @@ static void *doRun(void *arg)
 		pthread_cond_broadcast(&aofTool->cond);
 		pthread_mutex_unlock(&aofTool->mutex);
 
-		int result = writeLog(aofTool, &log);
-		free(log.buffer);
+		int result = writeBatch(aofTool, logs, count);
+		for (size_t i = 0; i < count; i++)
+			free(logs[i].buffer);
 		if (result != 0)
 		{
 			fprintf(stderr, "AOF write failed: %s\n", strerror(-result));
 			pthread_mutex_lock(&aofTool->mutex);
 			aofTool->failed = 1;
 			aofTool->flag = 2;
+			AOFLog log = {};
 			while (queueDequeue(&aofTool->aofQueue, &log) == 0)
 				free(log.buffer);
 			pthread_cond_broadcast(&aofTool->cond);
