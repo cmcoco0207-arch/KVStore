@@ -44,9 +44,10 @@ static void memoryAllocationError(TestErrorReport *report, const char *phase) {
                      "测试端格式化或内存分配失败");
 }
 
-void memoryTest(struct sockaddr_in *addr, size_t startCount,
-                size_t requestCount) {
+int memoryTest(struct sockaddr_in *addr, size_t startCount,
+               size_t requestCount, const TestPerfConfig *bench) {
   TestErrorReport errors = {};
+  TestPerfResult benchWrite = {}, benchRead = {}, benchDelete = {};
   size_t filled = 0, mixed = 0, cleaned = 0;
   size_t expectedCleanup = 0;
   int stressStarted = 0, cleanupStarted = 0, passed = 0;
@@ -196,6 +197,21 @@ void memoryTest(struct sockaddr_in *addr, size_t startCount,
   }
   if (testRunBatch(fd, &dbSize, 1, "清理后：DBSIZE", 1, &errors) != 0)
     goto finish;
+
+  if (bench != NULL && bench->count != 0) {
+    printf("[5] 并发性能测试：%zu 个 key，%u 客户端，流水线 %u，Value %zu 字节\n",
+           bench->count, bench->clients, bench->pipeline, bench->valueBytes);
+    if (testRunPerfPhase(addr, bench, "MEM_BENCH", SetType,
+                         "内存压测：SET", &benchWrite, &errors) != 0)
+      goto finish;
+    int readOK = testRunPerfPhase(addr, bench, "MEM_BENCH", GetType,
+                                  "内存压测：GET", &benchRead, &errors) == 0;
+    // 读取校验失败时仍尝试删除压测 key，避免把已写入数据留在服务中。
+    int deleteOK = testRunPerfPhase(addr, bench, "MEM_BENCH", DelType,
+                                    "内存压测：DEL", &benchDelete, &errors) == 0;
+    if (!readOK || !deleteOK)
+      goto finish;
+  }
   passed = 1;
 
 finish:
@@ -209,8 +225,17 @@ report:
   printf("测试数据清理：%s，已确认通过 %zu/%zu\n",
          cleanupStarted ? "已执行" : "未执行", cleaned,
          cleanupStarted ? expectedCleanup : 0);
-  printf("最终结果：%s\n", passed && errors.count == 0 ? "通过" : "失败");
+  if (bench != NULL && bench->count != 0) {
+    printf("并发压测：%u 客户端；每客户端流水线 %u；Value %zu 字节\n",
+           bench->clients, bench->pipeline, bench->valueBytes);
+    testPrintPerfResult("SET", bench, &benchWrite, 1);
+    testPrintPerfResult("GET", bench, &benchRead, 1);
+    testPrintPerfResult("DEL", bench, &benchDelete, 0);
+  }
+  int success = passed && errors.count == 0;
+  printf("最终结果：%s\n", success ? "通过" : "失败");
   testReportPrint(&errors);
   vector_free(&requestKeys);
   vector_free(&appendKeys);
+  return success ? 0 : -1;
 }

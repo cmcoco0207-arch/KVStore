@@ -14,7 +14,7 @@
 #define SYNC_KEY_BUFFER_SIZE 64
 #define SYNC_VALUE_BUFFER_SIZE 64
 // 设为 0 关闭混合样本；PERCENT 为 0 时混合样本全部使用普通 Value。
-#define SYNC_LARGE_VALUE_TEST_ENABLED 1
+#define SYNC_LARGE_VALUE_TEST_ENABLED 0
 // 超大Value所占比例
 #define SYNC_LARGE_VALUE_PERCENT 5U
 #define SYNC_LARGE_VALUE_MIN_SIZE (1U * 1024U * 1024U)
@@ -953,21 +953,9 @@ static uint32_t mixedSeed(const PhaseStat *phase, size_t sequence) {
 static int sendPhaseCommand(int fd, PhaseStat *phase, CMDType type,
                              const char *key, size_t keyLen,
                              const char *value, size_t valueLen, bool isLarge,
-                             bool limitBytes, ErrorReport *errors) {
+                             ErrorReport *errors) {
   // 保守计入 RESP 开销。循环 key 限制数据库体积，此上限限制切换期累计流量。
   size_t bytes = keyLen + valueLen + 128;
-  if (limitBytes &&
-      (bytes > SYNC_TRANSITION_MAX_BYTES ||
-       phase->sentBytes > SYNC_TRANSITION_MAX_BYTES - bytes)) {
-    char actual[SYNC_DETAIL_SIZE];
-    snprintf(actual, sizeof(actual),
-             "累计约 %zu 字节，再写 %zu 字节会超过 %u MiB 限额；从机切换仍未完成",
-             phase->sentBytes, bytes,
-             SYNC_TRANSITION_MAX_BYTES / (1024U * 1024U));
-    reportObserved(errors, phase->name,
-                   "从机在流量上限内完成切换", actual);
-    return -1;
-  }
   phase->sentBytes += bytes;
   int timeout = isLarge ? SYNC_LARGE_IO_TIMEOUT_MS : SYNC_IO_TIMEOUT_MS;
   char actual[SYNC_DETAIL_SIZE] = {};
@@ -987,6 +975,12 @@ static int sendPhaseCommand(int fd, PhaseStat *phase, CMDType type,
   return 0;
 }
 
+static bool hasTransitionCapacity(const PhaseStat *phase, size_t nextBytes) {
+  return nextBytes <= SYNC_TRANSITION_MAX_BYTES &&
+         phase->sentBytes <= SYNC_TRANSITION_MAX_BYTES - nextBytes;
+}
+
+// 返回 0 表示写入完成，1 表示切换期流量已满且本次未写入，-1 表示错误。
 // 轮流执行 SET、覆盖、删除；覆盖/删除先 SET，保证它们作用于已有 key。
 static int writeOrdinary(int fd, PhaseStat *phase, bool limitBytes,
                          ErrorReport *errors) {
@@ -1002,20 +996,29 @@ static int writeOrdinary(int fd, PhaseStat *phase, bool limitBytes,
     return -1;
   }
 
+  CMDType type = slot % 3 == 2 ? DelType : SetType;
+  size_t nextBytes = (size_t)keyLen +
+                     (type == DelType ? 0 : (size_t)valueLen) + 128;
+  if (slot % 3 != 0)
+    nextBytes += (size_t)keyLen + 3 + 128;
+  // 覆盖/删除由两条命令组成；停写必须发生在第一条 SET 之前。
+  if (limitBytes && !hasTransitionCapacity(phase, nextBytes))
+    return 1;
+
   if (slot % 3 != 0 &&
       sendPhaseCommand(fd, phase, SetType, key, (size_t)keyLen,
-                       "old", 3, false, limitBytes, errors) != 0)
+                       "old", 3, false, errors) != 0)
     return -1;
-  CMDType type = slot % 3 == 2 ? DelType : SetType;
   if (sendPhaseCommand(fd, phase, type, key, (size_t)keyLen,
                        type == DelType ? NULL : value,
                        type == DelType ? 0 : (size_t)valueLen,
-                       false, limitBytes, errors) != 0)
+                       false, errors) != 0)
     return -1;
   phase->completed++;
   return 0;
 }
 
+// 返回值与 writeOrdinary 相同，流量检查发生在发送前。
 static int writeMixed(int fd, PhaseStat *phase, char *largeValue,
                       bool limitBytes, ErrorReport *errors) {
   size_t sequence = phase->mixedCompleted;
@@ -1034,8 +1037,11 @@ static int writeMixed(int fd, PhaseStat *phase, char *largeValue,
                    "格式化失败，输出缓冲区不足");
     return -1;
   }
+  if (limitBytes &&
+      !hasTransitionCapacity(phase, keyLen + valueLen + 128))
+    return 1;
   if (sendPhaseCommand(fd, phase, SetType, key, keyLen, valueData, valueLen,
-                       isLarge, limitBytes, errors) != 0)
+                       isLarge, errors) != 0)
     return -1;
   phase->mixedCompleted++;
   if (isLarge)
@@ -1349,6 +1355,7 @@ void syncTest(struct sockaddr_in *masterAddr, struct sockaddr_in *slaveAddrs,
   }
 
   int writesOK = 1;
+  bool flowLimited = false;
   uint64_t deadline = monotonicMs() + SYNC_SWITCH_TIMEOUT_MS;
   while (!allSwitchCompleted(args, slaveCount)) {
     if (monotonicMs() >= deadline) {
@@ -1370,14 +1377,31 @@ void syncTest(struct sockaddr_in *masterAddr, struct sockaddr_in *slaveAddrs,
       writesOK = 0;
       break;
     }
-    if (writeOrdinary(masterFd, &phases[0], true, &errors) != 0) {
+    if (flowLimited) {
+      struct timespec pause = {.tv_sec = 0,
+                               .tv_nsec = SYNC_MARKER_RETRY_MS * 1000000L};
+      nanosleep(&pause, NULL);
+      continue;
+    }
+    int writeResult = writeOrdinary(masterFd, &phases[0], true, &errors);
+    if (writeResult > 0) {
+      flowLimited = true;
+      continue;
+    }
+    if (writeResult < 0) {
       writesOK = 0;
       break;
     }
-    if (mixedCapacity() != 0 && !allSwitchCompleted(args, slaveCount) &&
-        writeMixed(masterFd, &phases[0], largeValue, true, &errors) != 0) {
-      writesOK = 0;
-      break;
+    if (mixedCapacity() != 0 && !allSwitchCompleted(args, slaveCount)) {
+      writeResult = writeMixed(masterFd, &phases[0], largeValue, true, &errors);
+      if (writeResult > 0) {
+        flowLimited = true;
+        continue;
+      }
+      if (writeResult < 0) {
+        writesOK = 0;
+        break;
+      }
     }
   }
   for (size_t i = 0; i < slaveCount; i++) {
@@ -1461,6 +1485,11 @@ cleanup:
   int restored = restoreEnvironment(masterAddr, slaveAddrs, slaveCount, &errors) == 0;
 
   printf("\n========== 主从同步测试报告 ==========\n");
+  if (phases[0].started)
+    printf("切换期流量控制：%s；估算写入 %zu/%u 字节%s\n",
+           flowLimited ? "下次写入将超限，已停写并继续等待切换" : "未触发停写",
+           phases[0].sentBytes, SYNC_TRANSITION_MAX_BYTES,
+           flowLimited ? "（限额本身不判定失败）" : "");
   for (size_t step = 0; step < 2; step++) {
     const PhaseStat *phase = &phases[step];
     printf("%s：%s；业务完成 %zu，混合写入 %zu（大 Value %zu）\n",

@@ -202,14 +202,16 @@ void appendChar(CharP *des, CharP *src, int keepSrc) {
 /* -------- RESP 工具 -------- */
 CharP cmdToRespMsg(CMD *cmds, int size) {
   CharP msg = {};
+  size_t capacity = 0;
   for (int i = 0; i < size; i++) {
     CMD  *cmd  = cmds + i;
     Resp  resp = {};
+    Resp elements[3] = {};
     resp.type  = eArr;
 
     if (cmd->type == SetType) {
       resp.data.arrData.count    = 3;
-      resp.data.arrData.contents = (Resp *)malloc(sizeof(Resp) * 3);
+      resp.data.arrData.contents = elements;
 
       Resp *cmdEle   = resp.data.arrData.contents;
       Resp *cmdKey   = resp.data.arrData.contents + 1;
@@ -229,7 +231,7 @@ CharP cmdToRespMsg(CMD *cmds, int size) {
 
     } else if (cmd->type == ReplicaOfType) {
       resp.data.arrData.count    = 3;
-      resp.data.arrData.contents = (Resp *)malloc(sizeof(Resp) * 3);
+      resp.data.arrData.contents = elements;
 
       Resp *cmdEle   = resp.data.arrData.contents;
       Resp *cmdKey   = resp.data.arrData.contents + 1;
@@ -249,7 +251,7 @@ CharP cmdToRespMsg(CMD *cmds, int size) {
 
     } else if (cmd->type == GetType || cmd->type == DelType) {
       resp.data.arrData.count    = 2;
-      resp.data.arrData.contents = (Resp *)malloc(sizeof(Resp) * 2);
+      resp.data.arrData.contents = elements;
 
       Resp *cmdEle = resp.data.arrData.contents;
       Resp *cmdKey = resp.data.arrData.contents + 1;
@@ -268,7 +270,7 @@ CharP cmdToRespMsg(CMD *cmds, int size) {
 
     } else if (cmd->type == DBSizeType) {
       resp.data.arrData.count    = 1;
-      resp.data.arrData.contents = (Resp *)malloc(sizeof(Resp));
+      resp.data.arrData.contents = elements;
 
       Resp *cmdEle              = resp.data.arrData.contents;
       cmdEle->type              = eString;
@@ -277,7 +279,7 @@ CharP cmdToRespMsg(CMD *cmds, int size) {
 
     } else if (cmd->type == ShutdownType) {
       resp.data.arrData.count    = 1;
-      resp.data.arrData.contents = (Resp *)malloc(sizeof(Resp));
+      resp.data.arrData.contents = elements;
 
       Resp *cmdEle              = resp.data.arrData.contents;
       cmdEle->type              = eString;
@@ -286,7 +288,7 @@ CharP cmdToRespMsg(CMD *cmds, int size) {
 
     } else if (cmd->type == CloseAOFType) {
       resp.data.arrData.count    = 1;
-      resp.data.arrData.contents = (Resp *)malloc(sizeof(Resp));
+      resp.data.arrData.contents = elements;
 
       Resp *cmdEle              = resp.data.arrData.contents;
       cmdEle->type              = eString;
@@ -295,7 +297,7 @@ CharP cmdToRespMsg(CMD *cmds, int size) {
 
     } else if (cmd->type == RunningAOFType) {
       resp.data.arrData.count    = 1;
-      resp.data.arrData.contents = (Resp *)malloc(sizeof(Resp));
+      resp.data.arrData.contents = elements;
 
       Resp *cmdEle              = resp.data.arrData.contents;
       cmdEle->type              = eString;
@@ -304,7 +306,7 @@ CharP cmdToRespMsg(CMD *cmds, int size) {
 
     } else if (cmd->type == FlushAllType) {
       resp.data.arrData.count    = 1;
-      resp.data.arrData.contents = (Resp *)malloc(sizeof(Resp));
+      resp.data.arrData.contents = elements;
 
       Resp *cmdEle              = resp.data.arrData.contents;
       cmdEle->type              = eString;
@@ -317,21 +319,33 @@ CharP cmdToRespMsg(CMD *cmds, int size) {
 
     CharP data = {};
     int   res  = serializeResp(&resp, &data.data, &data.len);
-    free(resp.data.arrData.contents);
-    assert(res == 0);
-
-    if (msg.data == NULL) {
-      msg = data;
-    } else {
-      size_t len = data.len + msg.len;
-      char  *p   = (char *)malloc(len);
-      memcpy(p, msg.data, msg.len);
-      memcpy(p + msg.len, data.data, data.len);
-      free(msg.data);
+    if (res != 0 || data.data == NULL || data.len > SIZE_MAX - msg.len) {
       free(data.data);
-      msg.data = p;
-      msg.len  = len;
+      free(msg.data);
+      return (CharP){};
     }
+    size_t needed = msg.len + data.len;
+    if (needed > capacity) {
+      size_t newCapacity = capacity == 0 ? 4096 : capacity;
+      while (newCapacity < needed) {
+        if (newCapacity > SIZE_MAX / 2) {
+          newCapacity = needed;
+          break;
+        }
+        newCapacity *= 2;
+      }
+      char *grown = realloc(msg.data, newCapacity);
+      if (grown == NULL) {
+        free(data.data);
+        free(msg.data);
+        return (CharP){};
+      }
+      msg.data = grown;
+      capacity = newCapacity;
+    }
+    memcpy(msg.data + msg.len, data.data, data.len);
+    msg.len = needed;
+    free(data.data);
   }
   return msg;
 }
@@ -340,6 +354,7 @@ CharP cmdToRespMsg(CMD *cmds, int size) {
 // 成功返回 0，失败返回 -1
 int recvRespAll(int fd, Resp *respArray, int expectedCount, CharP *outBuffer) {
   CharP  recvBuf    = {};
+  size_t capacity = 0;
   size_t parsedLen   = 0;
   int    parsedCount = 0;
 
@@ -348,8 +363,32 @@ int recvRespAll(int fd, Resp *respArray, int expectedCount, CharP *outBuffer) {
     int  r = recv(fd, tempBuf, sizeof(tempBuf), 0);
 
     if (r > 0) {
-      CharP chunk = {.data = tempBuf, .len = r};
-      appendChar(&recvBuf, &chunk, 1);
+      if ((size_t)r > SIZE_MAX - recvBuf.len) {
+        free(recvBuf.data);
+        errno = EOVERFLOW;
+        return -1;
+      }
+      size_t needed = recvBuf.len + (size_t)r;
+      if (needed > capacity) {
+        size_t newCapacity = capacity == 0 ? BufferSize : capacity;
+        while (newCapacity < needed) {
+          if (newCapacity > SIZE_MAX / 2) {
+            newCapacity = needed;
+            break;
+          }
+          newCapacity *= 2;
+        }
+        char *grown = realloc(recvBuf.data, newCapacity);
+        if (grown == NULL) {
+          free(recvBuf.data);
+          errno = ENOMEM;
+          return -1;
+        }
+        recvBuf.data = grown;
+        capacity = newCapacity;
+      }
+      memcpy(recvBuf.data + recvBuf.len, tempBuf, (size_t)r);
+      recvBuf.len = needed;
     } else if (r == 0) {
       errno = ECONNRESET;
       free(recvBuf.data);

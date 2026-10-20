@@ -40,12 +40,15 @@ static void freeStoreBatch(CMD *cmds, size_t count) {
   }
 }
 
-void storeTest(struct sockaddr_in *addr, size_t requestCount, int rdb) {
+int storeTest(struct sockaddr_in *addr, size_t requestCount, int rdb,
+              const TestPerfConfig *bench) {
   TestErrorReport errors = {};
+  TestPerfResult benchWrite = {}, benchRead = {};
   size_t written = 0, verified = 0;
   int modeReady = 0, shutdownAccepted = 0, restarted = 0;
   int verifyStarted = 0, passed = 0;
   int fd = -1;
+  double shutdownSeconds = 0;
   ValueSignature *signatures = NULL;
   char ip[INET_ADDRSTRLEN] = {};
   inet_ntop(AF_INET, &addr->sin_addr, ip, sizeof(ip));
@@ -112,11 +115,25 @@ void storeTest(struct sockaddr_in *addr, size_t requestCount, int rdb) {
   if (testRunBatch(fd, &dbSize, 1, "写入后：DBSIZE", 1, &errors) != 0)
     goto finish;
 
+  if (bench != NULL && bench->count != 0) {
+    printf("[性能] 持久化模式并发写入：%zu 个 key，%u 客户端，流水线 %u，Value %zu 字节\n",
+           bench->count, bench->clients, bench->pipeline, bench->valueBytes);
+    if (testRunPerfPhase(addr, bench, "STORE_BENCH", SetType,
+                         "持久化压测：SET", &benchWrite, &errors) != 0)
+      goto finish;
+  }
+
   printf("[3] 触发服务器关闭（持久化写入磁盘）\n");
   CMD shutdownCmd = {.type = ShutdownType};
+  struct timespec shutdownStart = {}, shutdownEnd = {};
+  clock_gettime(CLOCK_MONOTONIC, &shutdownStart);
   if (testRunBatch(fd, &shutdownCmd, 1, "触发持久化：SHUTDOWN", 1,
                    &errors) != 0)
     goto finish;
+  clock_gettime(CLOCK_MONOTONIC, &shutdownEnd);
+  shutdownSeconds = (double)(shutdownEnd.tv_sec - shutdownStart.tv_sec) +
+                    (double)(shutdownEnd.tv_nsec - shutdownStart.tv_nsec) /
+                        1000000000.0;
   shutdownAccepted = 1;
   close(fd);
   fd = -1;
@@ -163,6 +180,12 @@ void storeTest(struct sockaddr_in *addr, size_t requestCount, int rdb) {
       goto finish;
     verified += count;
   }
+  if (bench != NULL && bench->count != 0) {
+    printf("[性能] 重启后并发校验 %zu 个压测 key...\n", bench->count);
+    if (testRunPerfPhase(addr, bench, "STORE_BENCH", GetType,
+                         "持久化压测：重启后 GET", &benchRead, &errors) != 0)
+      goto finish;
+  }
   passed = 1;
 
 finish:
@@ -177,9 +200,19 @@ report:
   printf("关服命令：%s；重启后连接：%s\n",
          shutdownAccepted ? "收到 OK" : "未完成",
          restarted ? "成功" : "未完成");
+  if (shutdownAccepted)
+    printf("SHUTDOWN 命令耗时：%.3f 秒\n", shutdownSeconds);
   printf("重启后数据校验：%s，已确认通过 %zu/%zu\n",
          verifyStarted ? "已执行" : "未执行", verified, requestCount);
-  printf("最终结果：%s\n", passed && errors.count == 0 ? "通过" : "失败");
+  if (bench != NULL && bench->count != 0) {
+    printf("并发压测：%u 客户端；每客户端流水线 %u；Value %zu 字节\n",
+           bench->clients, bench->pipeline, bench->valueBytes);
+    testPrintPerfResult("持久化写入 SET", bench, &benchWrite, 1);
+    testPrintPerfResult("重启后读取 GET", bench, &benchRead, 1);
+  }
+  int success = passed && errors.count == 0;
+  printf("最终结果：%s\n", success ? "通过" : "失败");
   testReportPrint(&errors);
   free(signatures);
+  return success ? 0 : -1;
 }
