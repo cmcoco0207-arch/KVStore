@@ -17,13 +17,13 @@ typedef struct AOFLog
 // Gemini
 typedef struct AOFQueue
 {
-	size_t capacity;        
-	size_t mask;     
-	struct AOFLog* buffer;   
+	size_t capacity;
+	size_t mask;
+	struct AOFLog* buffer;
 
-	
-	_Alignas(64) _Atomic size_t tail; 
-	_Alignas(64) _Atomic size_t head; 
+
+	_Alignas(64) _Atomic size_t tail;
+	_Alignas(64) _Atomic size_t head;
 }AOFQueue;
 
 typedef struct AOFTool
@@ -32,7 +32,7 @@ typedef struct AOFTool
 	pthread_t thread;
 	struct io_uring ring;
 	int logFd;
-	pthread_cond_t cond;  
+	pthread_cond_t cond;
 	pthread_mutex_t mutex;
 	int flag;
 	int failed;

@@ -381,27 +381,6 @@ int handleEventCB(void *ctx, void *data, size_t size) {
   return 0;
 }
 
-static size_t sendAll(int fd, char *msg, size_t msgLen) {
-  size_t tol = 0;
-  while (1) {
-    int ret = send(fd, msg + tol, msgLen - tol, 0);
-    if (ret < 0) {
-      if (errno == EINTR)
-        continue;
-      fprintf(stderr, "send failed: %s\n", strerror(errno));
-      return -1;
-    } else if (ret == 0) {
-      fprintf(stderr, "Connection closed by peer\n");
-      return -1;
-    } else {
-      tol += ret;
-      if (tol >= msgLen)
-        break;
-    }
-  }
-  return tol;
-}
-
 static long long monotonicMilliseconds() {
   struct timespec now = {};
   clock_gettime(CLOCK_MONOTONIC, &now);
@@ -812,18 +791,6 @@ static void setWaitTimeout(struct timespec *timeout, long timeoutMs) {
     timeout->tv_sec++;
     timeout->tv_nsec -= 1000 * 1000 * 1000;
   }
-}
-
-// 判断收到的回复指令是不是OK
-static int isOk(const char *buffer, int bufferLen) {
-  static char ok[] = "+OK\r\n";
-  if (bufferLen != (int)strlen(ok)) {
-    return -1;
-  }
-  if (strncmp(ok, buffer, bufferLen) == 0) {
-    return 0;
-  }
-  return -1;
 }
 
 // 解析连续的RESP应答，返回下一个未消费字节的下标

@@ -730,7 +730,14 @@ static int syncRDBFromMaster(int masterFd) {
 
   // 载入RBD数据
   SerializeBufferInfor bufferInfor = {};
-  serializeArrayIn(mapData, recvSize, &bufferInfor);
+  int parseResult = serializeArrayIn(mapData, recvSize, &bufferInfor);
+  if (parseResult != 0) {
+    log_error("RDB parse failed handle=%d bytes=%zu error=%d",
+              g_slaveHandle, recvSize, parseResult);
+    munmap(mapData, recvSize);
+    close(masterFd);
+    return -2;
+  }
   for (uint i = 0; i < bufferInfor.count; i++) {
     CharP *key = &bufferInfor.keys[i];
     CharP *value = &bufferInfor.values[i];
@@ -1665,11 +1672,22 @@ static int init_kvengine(void) {
     }
 
     char *mapData = mmap(NULL, sb.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (mapData == MAP_FAILED) {
+      fprintf(stderr, "Map data source failed: %s\n", strerror(errno));
+      close(fd);
+      return -1;
+    }
 
     size_t loadSize = 0;
     if (_config.importSource == 1) {
       SerializeBufferInfor bufferInfor = {};
-      serializeArrayIn(mapData, sb.st_size, &bufferInfor);
+      int parseResult = serializeArrayIn(mapData, sb.st_size, &bufferInfor);
+      if (parseResult != 0) {
+        fprintf(stderr, "RDB parse failed: %d\n", parseResult);
+        munmap(mapData, sb.st_size);
+        close(fd);
+        return -1;
+      }
       for (uint i = 0; i < bufferInfor.count; i++) {
         CharP *key = &bufferInfor.keys[i];
         CharP *value = &bufferInfor.values[i];
@@ -1985,7 +2003,8 @@ int main(int argc, char *argv[]) {
            _config.grade, _config.structure);
 
   printf("Init kvengine\n");
-  init_kvengine();
+  if (init_kvengine() != 0)
+    return -1;
 
   // 让 resp.c 与全项目共用内存池分配器，保证回复 Resp 的构造/释放一致
   setMallocOpr(kvs_malloc, kvs_free);
