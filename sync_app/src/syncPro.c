@@ -20,7 +20,7 @@ static void exitSignalHandler(int signalValue) {
 }
 
 int main(int argc, char **argv) {
-  if (argc != 5) {
+  if (argc != 5 && argc != 6) {
     fprintf(stderr, "Error params\n");
     return -1;
   }
@@ -49,7 +49,13 @@ int main(int argc, char **argv) {
     if (parsed <= 65535)
       port = (unsigned)parsed;
   }
-  kvsLogInit("kvstore_sync", port);
+  int logReady = kvsLogInit("kvstore_sync", port);
+  if (argc == 6 && strcmp(argv[5], "file") == 0) {
+    if (logReady != 0 || kvsLogRouteStdioToFile() != 0)
+      return -1;
+  } else if (logReady != 0) {
+    fprintf(stderr, "Cannot open sync log file: %s\n", strerror(errno));
+  }
   log_info("sync app starting server_pid=%ld", (long)serverPid);
 
   printf("KVStore_Path: %s\n", serverPath);
