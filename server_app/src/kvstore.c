@@ -61,6 +61,10 @@ int g_slaveKey = 1000;
 
 pid_t g_syncAppPid = -1; // 同步进程的pid
 
+static int g_startupConsoleFd = -1;
+static pid_t g_serverPid;
+static char g_configWarning[128];
+
 // 作为从机模式时从主机处请求的Key
 int g_slaveHandle = 0;
 
@@ -1828,7 +1832,8 @@ static void dest_kvengine(void) {
   // closeSyncTool(&g_sync);
 }
 
-static void printConfig() {
+static void printConfig(const char *configFile) {
+  printf("configFile:%s\n", configFile);
   printf("startPort:%d\n", _config.startPort);
   printf("portCount:%d\n", _config.portCount);
   printf("netMode:%d\n", _config.netMode);
@@ -1836,6 +1841,25 @@ static void printConfig() {
   printf("aofStatus:%d\n", _config.aofStatus);
   printf("grade:%d\n", _config.grade);
   printf("kvdb:%s\n", _config.kvdb);
+  printf("consoleOutput:%d\n", _config.consoleOutput);
+}
+
+static void printGoodbye(void) {
+  // 防止子进程退出时打印 Goodbye，影响父进程
+  if (getpid() == g_serverPid && g_startupConsoleFd >= 0) {
+    fflush(stdout);
+    fflush(stderr);
+    dprintf(g_startupConsoleFd, "Goodbye\n");
+  }
+  if (g_startupConsoleFd >= 0)
+    close(g_startupConsoleFd);
+}
+
+static void stopSignalHandler(int signalValue) {
+  if (getpid() == g_serverPid && g_startupConsoleFd >= 0)
+    write(g_startupConsoleFd, "Goodbye\n", sizeof("Goodbye\n") - 1);
+  // SA_RESETHAND 已恢复默认处理；返回后由该信号终止进程。
+  kill(getpid(), signalValue);
 }
 
 static int is_all_digits(const char *s, size_t len) {
@@ -1851,7 +1875,8 @@ static int is_all_digits(const char *s, size_t len) {
 static int find_max_file(const char *suffix, char *out_name, size_t out_size) {
   DIR *dir = opendir(".");
   if (!dir) {
-    perror("opendir failed");
+    snprintf(g_configWarning, sizeof(g_configWarning),
+             "Search data source failed: %s", strerror(errno));
     return -1;
   }
 
@@ -1919,6 +1944,7 @@ static void initConfig(char *configFile) {
   _config.aofStatus = eCLOSEAOF;
   _config.grade = eMaster;
   _config.kvdb = kvdb;
+  _config.consoleOutput = 0;
 
   _config.importSource = 0;
 
@@ -1931,8 +1957,7 @@ static void initConfig(char *configFile) {
       if (key == NULL || value == NULL) {
         continue;
       }
-      if (value[strlen(value) - 1] == '\n')
-        value[strlen(value) - 1] = 0;
+      value[strcspn(value, "\r\n")] = '\0';
       char *endP = NULL;
       int val = strtol(value, &endP, 10);
 
@@ -1960,19 +1985,68 @@ static void initConfig(char *configFile) {
         }
       } else if (strcmp(key, "aof") == 0) {
         _config.aofStatus = val;
+      } else if (strcmp(key, "consoleOutput") == 0) {
+        if (strcmp(value, "0") == 0 || strcmp(value, "1") == 0)
+          _config.consoleOutput = val;
+        else
+          snprintf(g_configWarning, sizeof(g_configWarning),
+                   "Invalid consoleOutput value: %s (use 0 or 1)", value);
       }
     }
     fclose(fileP);
+  } else {
+    snprintf(g_configWarning, sizeof(g_configWarning),
+             "Open configuration file failed: %s", strerror(errno));
   }
 
   memset(g_slaveDevs, 0, sizeof(g_slaveDevs));
 
-  printConfig();
 }
 
 int main(int argc, char *argv[]) {
   if (argc != 2)
     return -1;
+
+  g_serverPid = getpid();
+  g_startupConsoleFd = dup(STDOUT_FILENO);
+  if (g_startupConsoleFd < 0)
+    return -1;
+  if (fcntl(g_startupConsoleFd, F_SETFD, FD_CLOEXEC) < 0) {
+    close(g_startupConsoleFd);
+    return -1;
+  }
+  atexit(printGoodbye);
+  setvbuf(stdout, NULL, _IONBF, 0);
+
+  memset(&_config, 0, sizeof(Configuration));
+  strcpy(_config.appPath, argv[0]);
+  initConfig(argv[1]);
+
+  printConfig(argv[1]);
+  printf("Welcome\n");
+
+  int port = _config.startPort;
+  int logReady = kvsLogInit("kvstore_server", (unsigned)port);
+  if (!_config.consoleOutput) {
+    if (logReady != 0 || kvsLogRouteStdioToFile() != 0) {
+      dprintf(g_startupConsoleFd, "logStatus: unavailable (%s)\n", strerror(errno));
+      return -1;
+    }
+  } else if (logReady != 0) {
+    fprintf(stderr, "Cannot open server log file: %s\n", strerror(errno));
+  }
+  if (g_configWarning[0] != '\0')
+    fprintf(stderr, "%s\n", g_configWarning);
+
+  struct sigaction stopAction = {};
+  stopAction.sa_handler = stopSignalHandler;
+  sigemptyset(&stopAction.sa_mask);
+  stopAction.sa_flags = SA_RESETHAND;
+  if (sigaction(SIGINT, &stopAction, NULL) != 0 ||
+      sigaction(SIGTERM, &stopAction, NULL) != 0) {
+    perror("sigaction stop signal failed");
+    return -1;
+  }
 
   void *jemallocHandle = dlsym(RTLD_DEFAULT, "malloc_stats_print");
   if (jemallocHandle != NULL) {
@@ -1993,12 +2067,6 @@ int main(int argc, char *argv[]) {
   }
 
   printf("Init config\n");
-  memset(&_config, 0, sizeof(Configuration));
-  strcpy(_config.appPath, argv[0]);
-  initConfig(argv[1]);
-
-  int port = _config.startPort;
-  kvsLogInit("kvstore_server", (unsigned)port);
   log_info("server configured port=%d mode=%d structure=%d", port,
            _config.grade, _config.structure);
 

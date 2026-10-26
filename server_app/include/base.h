@@ -68,6 +68,7 @@ typedef struct Configuration // 配置信息
   AOFStatus aofStatus; // 是否启动aof log
   Distributed grade;
   char *kvdb; // 需要加载的数据源
+  int consoleOutput; // 1: 普通信息输出到终端；0: 输出到日志文件
 
   // 非配置文件管理的配置信息
   char appPath[256];   // 当前进程所在的路径

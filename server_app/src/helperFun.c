@@ -239,6 +239,7 @@ int startSyncAppProcess(Configuration *config, int *appPid) {
           serverPid,
           _config.udsPath,
           _config.pinMapPath,
+          _config.consoleOutput ? "console" : "file",
           NULL);
     // execl 失败
     fprintf(stderr, "Failed to exec sync_app: %s\n", strerror(errno));

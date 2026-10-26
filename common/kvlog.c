@@ -46,25 +46,20 @@ int kvsLogInit(const char *component, unsigned port) {
   const char *dir = getenv("KVSTORE_LOG_DIR");
   if (dir == NULL || *dir == '\0')
     dir = "/tmp/kvstore-logs";
-  if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
-    fprintf(stderr, "Create log directory %s failed: %s\n", dir,
-            strerror(errno));
+  if (mkdir(dir, 0755) != 0 && errno != EEXIST)
     return -1;
-  }
 
   char path[PATH_MAX];
   int length = snprintf(path, sizeof(path), "%s/%s_%u_%ld.log", dir,
                         component, port, (long)getpid());
   if (length < 0 || (size_t)length >= sizeof(path)) {
-    fprintf(stderr, "Log path is too long\n");
+    errno = ENAMETOOLONG;
     return -1;
   }
 
   FILE *file = fopen(path, "a");
-  if (file == NULL) {
-    fprintf(stderr, "Open log file %s failed: %s\n", path, strerror(errno));
+  if (file == NULL)
     return -1;
-  }
 
   g_logFile = file;
   g_logPort = port;
@@ -73,9 +68,35 @@ int kvsLogInit(const char *component, unsigned port) {
     log_set_lock(NULL, NULL);
     g_logFile = NULL;
     fclose(file);
+    errno = EIO;
     return -1;
   }
   log_set_quiet(true);
   log_info("log started component=%s path=%s", component, path);
+  return 0;
+}
+
+int kvsLogRouteStdioToFile(void) {
+  if (g_logFile == NULL)
+    return -1;
+
+  fflush(stdout);
+  fflush(stderr);
+  int savedStdout = dup(STDOUT_FILENO);
+  if (savedStdout < 0)
+    return -1;
+
+  int logFd = fileno(g_logFile);
+  if (dup2(logFd, STDOUT_FILENO) < 0) {
+    close(savedStdout);
+    return -1;
+  }
+  if (dup2(logFd, STDERR_FILENO) < 0) {
+    dup2(savedStdout, STDOUT_FILENO);
+    close(savedStdout);
+    return -1;
+  }
+  close(savedStdout);
+  setvbuf(stdout, NULL, _IONBF, 0);
   return 0;
 }
