@@ -69,6 +69,7 @@ typedef struct Configuration // 配置信息
   Distributed grade;
   char *kvdb; // 需要加载的数据源
   int consoleOutput; // 1: 普通信息输出到终端；0: 输出到日志文件
+  int allocatorMode; // 0: malloc/free（可通过 LD_PRELOAD 使用 jemalloc）；1: 内部池
 
   // 非配置文件管理的配置信息
   char appPath[256];   // 当前进程所在的路径

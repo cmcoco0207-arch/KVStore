@@ -1,6 +1,6 @@
 #pragma once
+#include <stdatomic.h>
 
-//不支持跨线程
 typedef unsigned int uint;
 
 typedef struct MemBlock
@@ -22,9 +22,9 @@ typedef struct MemPool
 	MemBlock* mem512;
 	MemBlock* mem1024;
 	MemBlock* mem2048;
-	MemBlock* mem4096;//页大小
+	MemBlock* mem4096;
 	MemBlock* mem8192;
-
+	atomic_bool memLock[10]; // 姣忎釜灏哄妗ｄ綅鐙珛淇濇姢绌洪棽閾捐〃鍜屾墿瀹归摼
 	MemBlock* memBlocks[10];
 }MemPool;
 
@@ -35,3 +35,7 @@ void destroyMemPool(MemPool* memPool);
 
 void* mallocFromMemPool(MemPool* memPool, uint size);
 void freeFromMemPool(MemPool* memPool, void* p);
+
+// 閿佸畾鍜岃В閿佹墍鏈夊唴瀛樺潡
+void lockMemPoolForFork(MemPool* memPool);
+void unlockMemPoolAfterFork(MemPool* memPool);

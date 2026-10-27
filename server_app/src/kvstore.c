@@ -4,6 +4,7 @@
 #include "resp.h"
 #include <arpa/inet.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -64,6 +65,10 @@ pid_t g_syncAppPid = -1; // 同步进程的pid
 static int g_startupConsoleFd = -1;
 static pid_t g_serverPid;
 static char g_configWarning[128];
+static int g_allocatorConfigError;//记录配置文件中是否配置了错误的选项
+
+static void lockPoolBeforeFork(void) { lockMemPoolForFork(&kv_memPool); }
+static void unlockPoolAfterFork(void) { unlockMemPoolAfterFork(&kv_memPool); }
 
 // 作为从机模式时从主机处请求的Key
 int g_slaveHandle = 0;
@@ -298,7 +303,7 @@ static int notifyMasterDisconnect() {
     }
   }
 
-  free(requestData.buffer);
+  kvs_free(requestData.buffer);
   close(masterFd);
   return result;
 }
@@ -686,11 +691,11 @@ static int syncRDBFromMaster(int masterFd) {
     printf("Send PSYNC command fail\n");
     log_error("RDB request failed handle=%d fd=%d sent=%zu expected=%zu",
               g_slaveHandle, masterFd, ret, pChar.length);
-    free(pChar.buffer);
+    kvs_free(pChar.buffer);
     close(masterFd);
     return -2;
   }
-  free(pChar.buffer);
+  kvs_free(pChar.buffer);
 
   /*接收RDB数据*/
   // 先接收RDB文件大小，准备接收缓冲区
@@ -783,10 +788,11 @@ static int syncCopyCacheFromMaster(int masterFd) {
       printf("Send PSYNC command fail\n");
       log_error("copy buffer request failed handle=%d fd=%d sent=%zu expected=%zu",
                 g_slaveHandle, masterFd, ret, pChar.length);
-      free(pChar.buffer);
+      kvs_free(pChar.buffer);
       close(masterFd);
       return -2;
     }
+    kvs_free(pChar.buffer);
   }
 
   /*读取增量数据*/
@@ -908,11 +914,11 @@ static int switchToSlave() {
     size_t ret = sendAll(masterFd, pChar.buffer, pChar.length);
     if (ret != pChar.length) {
       printf("Send PSYNC command fail\n");
-      free(pChar.buffer);
+      kvs_free(pChar.buffer);
       close(masterFd);
       return -2;
     }
-    free(pChar.buffer);
+    kvs_free(pChar.buffer);
 
     int retryCount = 0;
 
@@ -1842,6 +1848,7 @@ static void printConfig(const char *configFile) {
   printf("grade:%d\n", _config.grade);
   printf("kvdb:%s\n", _config.kvdb);
   printf("consoleOutput:%d\n", _config.consoleOutput);
+  printf("allocatorMode:%d\n", _config.allocatorMode);
 }
 
 static void printGoodbye(void) {
@@ -1945,6 +1952,7 @@ static void initConfig(char *configFile) {
   _config.grade = eMaster;
   _config.kvdb = kvdb;
   _config.consoleOutput = 0;
+  _config.allocatorMode = 0;
 
   _config.importSource = 0;
 
@@ -1991,6 +1999,14 @@ static void initConfig(char *configFile) {
         else
           snprintf(g_configWarning, sizeof(g_configWarning),
                    "Invalid consoleOutput value: %s (use 0 or 1)", value);
+      } else if (strcmp(key, "allocatorMode") == 0) {
+        if (strcmp(value, "0") == 0 || strcmp(value, "1") == 0)
+          _config.allocatorMode = val;
+        else {
+          g_allocatorConfigError = 1;
+          snprintf(g_configWarning, sizeof(g_configWarning),
+                   "Invalid allocatorMode value: %.80s (use 0 or 1)", value);
+        }
       }
     }
     fclose(fileP);
@@ -2022,6 +2038,11 @@ int main(int argc, char *argv[]) {
   strcpy(_config.appPath, argv[0]);
   initConfig(argv[1]);
 
+  if (g_allocatorConfigError) {
+    fprintf(stderr, "%s\n", g_configWarning);
+    return -1;
+  }
+
   printConfig(argv[1]);
   printf("Welcome\n");
 
@@ -2049,11 +2070,20 @@ int main(int argc, char *argv[]) {
   }
 
   void *jemallocHandle = dlsym(RTLD_DEFAULT, "malloc_stats_print");
-  if (jemallocHandle != NULL) {
-    printf("SUCCESS: jemalloc is loaded!\n");
+  if (_config.allocatorMode == 1) {
+    creatMemPool(&kv_memPool, 128);
+    int atForkResult = pthread_atfork(lockPoolBeforeFork, unlockPoolAfterFork,
+                                     unlockPoolAfterFork);//防止死锁
+    if (atForkResult != 0) {
+      fprintf(stderr, "Memory pool fork hook failed: %s\n", strerror(atForkResult));
+      destroyMemPool(&kv_memPool);
+      return -1;
+    }
+    printf("Allocator: internal pool (kvs_malloc/kvs_free)\n");
+  } else if (jemallocHandle != NULL) {
+    printf("Allocator: jemalloc\n");
   } else {
-    //creatMemPool(&kv_memPool, 10000);
-    printf("FAILURE: Standard malloc is being used.\n");
+    printf("Allocator: system malloc\n");
   }
 
   // 注册 SIGCHLD 信号处理函数，避免僵尸进程
@@ -2070,12 +2100,15 @@ int main(int argc, char *argv[]) {
   log_info("server configured port=%d mode=%d structure=%d", port,
            _config.grade, _config.structure);
 
-  printf("Init kvengine\n");
-  if (init_kvengine() != 0)
-    return -1;
-
-  // 让 resp.c 与全项目共用内存池分配器，保证回复 Resp 的构造/释放一致
+  // RESP 缓冲与业务对象使用相同的分配/释放入口。
   setMallocOpr(kvs_malloc, kvs_free);
+
+  printf("Init kvengine\n");
+  if (init_kvengine() != 0) {
+    if (_config.allocatorMode == 1)
+      destroyMemPool(&kv_memPool);
+    return -1;
+  }
 
   registerEventInputCB(kvsEventCB);
 #if (NETWORK_SELECT == NETWORK_REACTOR)
@@ -2088,8 +2121,8 @@ int main(int argc, char *argv[]) {
 #endif
 
   dest_kvengine();
-  // if (jemallocHandle == NULL)
-  //   destroyMemPool(&kv_memPool);
+  if (_config.allocatorMode == 1)
+    destroyMemPool(&kv_memPool);
   printf("Exit Server\n");
 
   return 0;

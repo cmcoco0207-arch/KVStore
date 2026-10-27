@@ -5,25 +5,17 @@ Configuration _config = {};
 int _exitKV = 0;
 MemPool kv_memPool = {};
 
-#define JEMALLOC
-
 void* kvs_malloc(size_t size) {
-
-return malloc(size);
-
-#ifdef JEMALLOC
+	if (_config.allocatorMode == 1 && size <= 8192)
+		return mallocFromMemPool(&kv_memPool, (uint)size);
 	return malloc(size);
-#endif // JEMALLOC
-	return mallocFromMemPool(&kv_memPool, size);
 }
 
 void kvs_free(void* ptr) {
-	return free(ptr);
-
-#ifdef JEMALLOC
-	return free(ptr);
-#endif // JEMALLOC
-	return freeFromMemPool(&kv_memPool, ptr);
+	if (_config.allocatorMode == 1)
+		freeFromMemPool(&kv_memPool, ptr);
+	else
+		free(ptr);
 }
 
 void createChar(CharP* p, uint len)
