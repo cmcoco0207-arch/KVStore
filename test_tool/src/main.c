@@ -6,7 +6,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <dlfcn.h>
 
 #define SYNC_SLAVE_LIST_BUFFER_SIZE 4096
 
@@ -103,20 +102,6 @@ static int iniGetInt(const char* path, const char* section, const char* key, int
 	if (iniGetStr(path, section, key, buf, sizeof(buf)))
 		return atoi(buf);
 	return def;
-}
-
-static TestPerfConfig readPerfConfig(const char* ini, const char* section)
-{
-	int count = iniGetInt(ini, section, "benchCount", 0);
-	int clients = iniGetInt(ini, section, "benchClients", 4);
-	int pipeline = iniGetInt(ini, section, "benchPipeline", 128);
-	int valueBytes = iniGetInt(ini, section, "benchValueBytes", 1024);
-	return (TestPerfConfig){
-		.count = count < 0 ? SIZE_MAX : (size_t)count,
-		.clients = clients < 0 ? 0U : (unsigned)clients,
-		.pipeline = pipeline < 0 ? 0U : (unsigned)pipeline,
-		.valueBytes = valueBytes < 0 ? 0U : (size_t)valueBytes,
-	};
 }
 
 static struct sockaddr_in makeAddr(const char* ip, short port)
@@ -269,10 +254,6 @@ static int validateSyncTopology(const struct sockaddr_in* master,
 // 入参：配置文件路径。各测试参数从 ini 的对应 section 读取
 int main(int argc, char** argv)
 {
-	void* jemallocHandle = dlsym(RTLD_DEFAULT, "malloc_stats_print");
-	if (jemallocHandle != NULL)
-		printf("SUCCESS: jemalloc is loaded!\n");
-
 	if (argc < 2)
 	{
 		printf("usage: %s <config.ini>\n", argv[0]);
@@ -289,32 +270,30 @@ int main(int argc, char** argv)
 		short port = (short)iniGetInt(ini, "memory", "port", 0);
 		size_t startCount = (size_t)iniGetInt(ini, "memory", "startCount", 0);
 		size_t requestCount = (size_t)iniGetInt(ini, "memory", "requestCount", 0);
-		TestPerfConfig bench = readPerfConfig(ini, "memory");
-		if (!testPerfConfigValid(&bench))
+		int batchSize = iniGetInt(ini, "memory", "batchSize", 10);
+		if (batchSize <= 0 || batchSize > 1024)
 		{
-			fprintf(stderr, "invalid [memory] benchmark config\n");
+			fprintf(stderr, "invalid [memory] batchSize (1..1024)\n");
 			return -1;
 		}
 
 		struct sockaddr_in addr = makeAddr(ip, port);
-		return memoryTest(&addr, startCount, requestCount, &bench);
+		return memoryTest(&addr, startCount, requestCount, (unsigned)batchSize);
 	}
 	else if (mode == 2) // 持久化测试
 	{
 		char ip[64] = {};
 		iniGetStr(ini, "store", "ip", ip, sizeof(ip));
 		short port = (short)iniGetInt(ini, "store", "port", 0);
-		int rdb = iniGetInt(ini, "store", "rdb", 1);
-		size_t count = (size_t)iniGetInt(ini, "store", "count", 0);
-		TestPerfConfig bench = readPerfConfig(ini, "store");
-		if (!testPerfConfigValid(&bench))
+		int count = iniGetInt(ini, "store", "count", 0);
+		if (count <= 0)
 		{
-			fprintf(stderr, "invalid [store] benchmark config\n");
+			fprintf(stderr, "invalid [store] count (must be positive)\n");
 			return -1;
 		}
 
 		struct sockaddr_in addr = makeAddr(ip, port);
-		return storeTest(&addr, count, rdb, &bench);
+		return storeTest(&addr, (size_t)count);
 	}
 	else if (mode == 3) // 主从同步测试
 	{

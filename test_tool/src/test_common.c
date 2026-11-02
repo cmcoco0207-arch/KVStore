@@ -116,6 +116,52 @@ char *generateRandomString(int min_len, int max_len, int *out_len) {
   return data;
 }
 
+static uint64_t nextPoolRandom(uint64_t *state) {
+  *state ^= *state << 13;
+  *state ^= *state >> 7;
+  *state ^= *state << 17;
+  return *state;
+}
+
+int testDataPoolInit(TestDataPool *pool, size_t keyCount) {
+  *pool = (TestDataPool){};
+  if (keyCount > SIZE_MAX / sizeof(TestKey))
+    return -1;
+  pool->keyCount = keyCount;
+  pool->keys = malloc((keyCount ? keyCount : 1) * sizeof(TestKey));
+  pool->valueData = malloc(TEST_VALUE_POOL_SIZE * KeyRangeMax);
+  if (pool->keys == NULL || pool->valueData == NULL)
+    return -1;
+  for (size_t i = 0; i < keyCount; i++) {
+    TestKey *key = &pool->keys[i];
+    int length = snprintf(key->text, sizeof(key->text), "%zu", i);
+    if (length <= 0 || (size_t)length >= sizeof(key->text))
+      return -1;
+    key->len = (size_t)length;
+  }
+  struct timespec seedTime = {};
+  clock_gettime(CLOCK_REALTIME, &seedTime);
+  uint64_t state = UINT64_C(0x9e3779b97f4a7c15) ^
+                   ((uint64_t)seedTime.tv_sec << 32) ^
+                   (uint64_t)seedTime.tv_nsec ^ (uint64_t)getpid();
+  if (state == 0)
+    state = UINT64_C(0x9e3779b97f4a7c15);
+  for (size_t i = 0; i < TEST_VALUE_POOL_SIZE; i++) {
+    CharP *value = &pool->values[i];
+    value->data = pool->valueData + i * KeyRangeMax;
+    value->len = 1 + nextPoolRandom(&state) % KeyRangeMax;
+    for (size_t j = 0; j < value->len; j++)
+      value->data[j] = (char)nextPoolRandom(&state);
+  }
+  return 0;
+}
+
+void testDataPoolFree(TestDataPool *pool) {
+  free(pool->valueData);
+  free(pool->keys);
+  *pool = (TestDataPool){};
+}
+
 /* -------- 网络工具 -------- */
 int sendTo(int fd, CharP *msg) {
   size_t pos = 0;
@@ -615,6 +661,30 @@ void testReportPrint(const TestErrorReport *report) {
   printf("==============================\n");
 }
 
+void testStatStart(TestCommandStat *stat) {
+  stat->started = 1;
+  clock_gettime(CLOCK_MONOTONIC, &stat->start);
+}
+
+void testStatFinish(TestCommandStat *stat) {
+  if (!stat->started || stat->finished)
+    return;
+  struct timespec end;
+  clock_gettime(CLOCK_MONOTONIC, &end);
+  stat->seconds = (double)(end.tv_sec - stat->start.tv_sec) +
+                  (double)(end.tv_nsec - stat->start.tv_nsec) / 1000000000.0;
+  stat->finished = 1;
+}
+
+void testStatPrint(const char *phase, TestCommandStat *stat) {
+  if (!stat->started)
+    return;
+  testStatFinish(stat);
+  printf("%s：命令 %zu；耗时 %.3f 秒；QPS %.0f\n", phase,
+         stat->completed, stat->seconds,
+         stat->seconds > 0 ? stat->completed / stat->seconds : 0);
+}
+
 uint64_t testValueHash(const char *data, size_t len) {
   uint64_t hash = UINT64_C(14695981039346656037);
   for (size_t i = 0; i < len; i++) {
@@ -740,6 +810,202 @@ static int replyMatches(const CMD *cmd, const Resp *resp) {
   }
 }
 
+void testBatchBuffersFree(TestBatchBuffers *buffers) {
+  free(buffers->sendData);
+  free(buffers->recvData);
+  *buffers = (TestBatchBuffers){};
+}
+
+static int ensureBatchCapacity(char **data, size_t *capacity, size_t needed) {
+  if (needed <= *capacity)
+    return 0;
+  size_t enlarged = *capacity ? *capacity : 4096;
+  while (enlarged < needed) {
+    if (enlarged > SIZE_MAX / 2) {
+      enlarged = needed;
+      break;
+    }
+    enlarged *= 2;
+  }
+  char *memory = realloc(*data, enlarged);
+  if (memory == NULL) {
+    errno = ENOMEM;
+    return -1;
+  }
+  *data = memory;
+  *capacity = enlarged;
+  return 0;
+}
+
+static int appendBatchData(TestBatchBuffers *buffers, size_t *length,
+                           const char *data, size_t dataLength) {
+  if (dataLength > SIZE_MAX - *length ||
+      (dataLength != 0 && data == NULL)) {
+    errno = EOVERFLOW;
+    return -1;
+  }
+  if (ensureBatchCapacity(&buffers->sendData, &buffers->sendCapacity,
+                          *length + dataLength) != 0)
+    return -1;
+  if (dataLength != 0)
+    memcpy(buffers->sendData + *length, data, dataLength);
+  *length += dataLength;
+  return 0;
+}
+
+static int appendBatchBulk(TestBatchBuffers *buffers, size_t *length,
+                           const char *data, size_t dataLength) {
+  char header[40];
+  int headerLength = snprintf(header, sizeof(header), "$%zu\r\n", dataLength);
+  if (headerLength <= 0 || (size_t)headerLength >= sizeof(header))
+    return -1;
+  return appendBatchData(buffers, length, header, (size_t)headerLength) == 0 &&
+                 appendBatchData(buffers, length, data, dataLength) == 0 &&
+                 appendBatchData(buffers, length, "\r\n", 2) == 0 ? 0 : -1;
+}
+
+static int encodeBatch(CMD *cmds, int count, TestBatchBuffers *buffers,
+                       size_t *length) {
+  *length = 0;
+  for (int i = 0; i < count; i++) {
+    const CMD *cmd = &cmds[i];
+    const char *name = NULL;
+    size_t arguments = 0;
+    switch (cmd->type) {
+    case SetType: name = "SET"; arguments = 3; break;
+    case GetType: name = "GET"; arguments = 2; break;
+    case DelType: name = "DEL"; arguments = 2; break;
+    case ReplicaOfType: name = "REPLICAOF"; arguments = 3; break;
+    case DBSizeType: name = "DBSIZE"; break;
+    case ShutdownType: name = "SHUTDOWN"; break;
+    case CloseAOFType: name = "CLOSEAOF"; break;
+    case RunningAOFType: name = "RUNAOF"; break;
+    case FlushAllType: name = "FLUSHALL"; break;
+    default: errno = EINVAL; return -1;
+    }
+    if (arguments == 0) {
+      if (appendBatchData(buffers, length, "*1\r\n+", 5) != 0 ||
+          appendBatchData(buffers, length, name, strlen(name)) != 0 ||
+          appendBatchData(buffers, length, "\r\n", 2) != 0)
+        return -1;
+      continue;
+    }
+    const char *arrayHeader = arguments == 3 ? "*3\r\n" : "*2\r\n";
+    if (appendBatchData(buffers, length, arrayHeader, 4) != 0 ||
+        appendBatchBulk(buffers, length, name, strlen(name)) != 0 ||
+        appendBatchBulk(buffers, length, cmd->key.data, cmd->key.len) != 0 ||
+        (arguments == 3 &&
+         appendBatchBulk(buffers, length, cmd->value.data, cmd->value.len) != 0))
+      return -1;
+  }
+  return 0;
+}
+
+static int requestDetailedBuffered(int fd, CMD *cmds, int size,
+                                   RequestDiagnostic *diagnostic,
+                                   TestBatchBuffers *buffers) {
+  *diagnostic = (RequestDiagnostic){.commandIndex = -1};
+  if (size <= 0 || buffers == NULL) {
+    snprintf(diagnostic->actual, sizeof(diagnostic->actual),
+             "无效的命令数量或批处理缓冲区");
+    return -1;
+  }
+  size_t sendLength = 0;
+  if (encodeBatch(cmds, size, buffers, &sendLength) != 0) {
+    snprintf(diagnostic->actual, sizeof(diagnostic->actual),
+             "命令编码或缓冲区分配失败：%s", strerror(errno));
+    return -1;
+  }
+  CharP message = {.data = buffers->sendData, .len = sendLength};
+  int sent = sendTo(fd, &message);
+  if (sent != (int)sendLength) {
+    snprintf(diagnostic->actual, sizeof(diagnostic->actual),
+             "发送失败：%s（已发送 %d/%zu 字节）",
+             sent < 0 ? strerror(errno) : "连接关闭", sent > 0 ? sent : 0,
+             sendLength);
+    return -1;
+  }
+
+  size_t recvLength = 0;
+  int received = 0;
+  while (received < size) {
+    size_t consumed = 0;
+    while (received < size && consumed < recvLength) {
+      Resp reply = {};
+      size_t used = 0;
+      int parseResult = analysisResp(buffers->recvData + consumed,
+                                     recvLength - consumed, &reply, &used);
+      if (parseResult != 0) {
+        if (parseResult == -2) {
+          errno = EPROTO;
+          goto receiveError;
+        }
+        break;
+      }
+      if (used == 0) {
+        errno = EPROTO;
+        goto receiveError;
+      }
+      if (cmds[received].type == DBSizeType && size == 1 &&
+          replyMatches(&cmds[received], &reply))
+        observedReply(&reply, diagnostic->actual, sizeof(diagnostic->actual));
+      if (!replyMatches(&cmds[received], &reply)) {
+        diagnostic->failedCount++;
+        if (diagnostic->commandIndex < 0) {
+          diagnostic->commandIndex = received;
+          expectedReply(&cmds[received], diagnostic->expected,
+                        sizeof(diagnostic->expected));
+          observedReply(&reply, diagnostic->actual,
+                        sizeof(diagnostic->actual));
+        }
+      }
+      freeResp(&reply, 0);
+      consumed += used;
+      received++;
+    }
+    if (consumed != 0) {
+      recvLength -= consumed;
+      if (recvLength != 0)
+        memmove(buffers->recvData, buffers->recvData + consumed, recvLength);
+    }
+    if (received == size)
+      break;
+    if (ensureBatchCapacity(&buffers->recvData, &buffers->recvCapacity,
+                            recvLength + 1) != 0)
+      goto receiveError;
+    ssize_t n = recv(fd, buffers->recvData + recvLength,
+                     buffers->recvCapacity - recvLength, 0);
+    if (n > 0) {
+      recvLength += (size_t)n;
+      continue;
+    }
+    if (n == 0) {
+      errno = ECONNRESET;
+      goto receiveError;
+    }
+    if (errno == EINTR)
+      continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      struct pollfd pfd = {.fd = fd, .events = POLLIN};
+      int ready;
+      do {
+        ready = poll(&pfd, 1, 30000);
+      } while (ready < 0 && errno == EINTR);
+      if (ready > 0)
+        continue;
+      if (ready == 0)
+        errno = ETIMEDOUT;
+    }
+    goto receiveError;
+  }
+  return diagnostic->failedCount == 0 ? 0 : -2;
+
+receiveError:
+  snprintf(diagnostic->actual, sizeof(diagnostic->actual),
+           "接收回复失败或回复不完整：%s", strerror(errno));
+  return -1;
+}
+
 int requestDetailed(int fd, CMD *cmds, int size,
                     RequestDiagnostic *diagnostic) {
   *diagnostic = (RequestDiagnostic){.commandIndex = -1};
@@ -800,15 +1066,13 @@ int requestDetailed(int fd, CMD *cmds, int size,
   return diagnostic->failedCount == 0 ? 0 : -2;
 }
 
-int testRunBatch(int fd, CMD *cmds, int size, const char *phase,
-                 size_t batchNumber, TestErrorReport *report) {
+int testRunBatchBuffered(int fd, CMD *cmds, int size, const char *phase,
+                         size_t batchNumber, TestErrorReport *report,
+                         TestBatchBuffers *buffers) {
   RequestDiagnostic diagnostic = {};
-  int result = requestDetailed(fd, cmds, size, &diagnostic);
-  if (result == 0) {
-    if (size == 1 && cmds[0].type == DBSizeType)
-      printf("    %s：%s\n", phase, diagnostic.actual);
+  int result = requestDetailedBuffered(fd, cmds, size, &diagnostic, buffers);
+  if (result == 0)
     return 0;
-  }
 
   char step[160];
   if (diagnostic.commandIndex >= 0) {
@@ -837,5 +1101,14 @@ int testRunBatch(int fd, CMD *cmds, int size, const char *phase,
     testReportObserved(report, step, "请求发送成功并收到完整有效回复",
                        diagnostic.actual);
   }
+  return result;
+}
+
+int testRunBatch(int fd, CMD *cmds, int size, const char *phase,
+                 size_t batchNumber, TestErrorReport *report) {
+  TestBatchBuffers buffers = {};
+  int result = testRunBatchBuffered(fd, cmds, size, phase, batchNumber,
+                                    report, &buffers);
+  testBatchBuffersFree(&buffers);
   return result;
 }

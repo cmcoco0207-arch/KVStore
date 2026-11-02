@@ -85,16 +85,14 @@ int set_event(int fd, int event, int flag) {
     struct epoll_event ev = {};
     ev.events = event;
     ev.data.fd = fd;
-    epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev);
+    return epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev);
   } else { // zero mod
 
     struct epoll_event ev = {};
     ev.events = event;
     ev.data.fd = fd;
-    epoll_ctl(epfd, EPOLL_CTL_MOD, fd, &ev);
+    return epoll_ctl(epfd, EPOLL_CTL_MOD, fd, &ev);
   }
-
-  return 0;
 }
 
 int event_register(int fd, int event) {
@@ -246,6 +244,8 @@ int send_cb(int fd) {
 int r_init_server(unsigned short port) {
 
   int sockfd = socket(AF_INET, SOCK_STREAM, 0);
+  if (sockfd < 0)
+    return -1;
   int opt = 1;
   setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
@@ -259,41 +259,72 @@ int r_init_server(unsigned short port) {
 
   if (-1 ==
       bind(sockfd, (struct sockaddr *)&servaddr, sizeof(struct sockaddr))) {
-    printf("bind failed: %s\n", strerror(errno));
+    int bindError = errno;
+    printf("bind failed: %s\n", strerror(bindError));
+    close(sockfd);
+    errno = bindError;
+    return -1;
   }
 
-  listen(sockfd, 1024);
+  if (listen(sockfd, 1024) != 0) {
+    int listenError = errno;
+    printf("listen failed: %s\n", strerror(listenError));
+    close(sockfd);
+    errno = listenError;
+    return -1;
+  }
   // printf("listen finshed: %d\n", sockfd); // 3
 
   return sockfd;
 }
 
-int reactor_start(unsigned short port, msg_handler handler) {
+int reactor_init(unsigned short port, msg_handler handler) {
 
   // unsigned short port = 2000;
   kvs_handler = handler;
 
   epfd = epoll_create(1);
+  if (epfd < 0)
+    return -1;
 
   int i = 0;
   for (i = 0; i < _config.portCount; i++) {
 
     int sockfd = r_init_server(port + i);
+    if (sockfd < 0)
+      goto startup_failed;
 
     conn_list[sockfd].fd = sockfd;
     conn_list[sockfd].r_action.recv_callback = accept_cb;
 
-    set_event(sockfd, EPOLLIN, 1);
+    if (set_event(sockfd, EPOLLIN, 1) != 0)
+      goto startup_failed;
   }
 
   // 添加uds
   conn_list[_config.udsServerFd].fd = _config.udsServerFd;
   conn_list[_config.udsServerFd].r_action.recv_callback = accept_cb;
-  set_event(_config.udsServerFd, EPOLLIN, 1);
+  if (set_event(_config.udsServerFd, EPOLLIN, 1) != 0)
+    goto startup_failed;
 
 
   gettimeofday(&begin, NULL);
+  return 0;
 
+startup_failed:
+  fprintf(stderr, "Reactor startup failed: %s\n", strerror(errno));
+  for (size_t fd = 0; fd < CONNECTION_SIZE; fd++) {
+    if (conn_list[fd].fd > 0) {
+      close(conn_list[fd].fd);
+      conn_list[fd].fd = 0;
+    }
+  }
+  close(epfd);
+  unlink(_config.udsPath);
+  return -1;
+}
+
+int reactor_run(void) {
   while (1) { // mainloop
 
     {

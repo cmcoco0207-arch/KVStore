@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "resp.h"
@@ -17,6 +18,9 @@
 /* -------- 常量 -------- */
 #define BufferSize   102400
 #define KeyRangeMax  10240
+// 基础测试预生成 1000 个随机长度的 Value，后续命令循环复用。
+#define TEST_VALUE_POOL_SIZE 1000
+#define TEST_KEY_SIZE 32
 
 /* -------- defer 宏 -------- */
 #define DEFER_CONCAT_(a, b) a##b
@@ -72,11 +76,47 @@ typedef struct {
 } TestErrorReport;
 
 typedef struct {
+  size_t completed;
+  struct timespec start;
+  double seconds;
+  int started;
+  int finished;
+} TestCommandStat;
+
+void testStatStart(TestCommandStat *stat);
+void testStatFinish(TestCommandStat *stat);
+void testStatPrint(const char *phase, TestCommandStat *stat);
+
+typedef struct {
   int commandIndex; // 批次中首条失败命令的下标；通信失败时为 -1。
   size_t failedCount;
   char expected[128];
   char actual[192];
 } RequestDiagnostic;
+
+typedef struct {
+  char *sendData;
+  size_t sendCapacity;
+  char *recvData;
+  size_t recvCapacity;
+} TestBatchBuffers;
+
+void testBatchBuffersFree(TestBatchBuffers *buffers);
+
+typedef struct {
+  char text[TEST_KEY_SIZE];
+  size_t len;
+} TestKey;
+
+typedef struct {
+  TestKey *keys;
+  size_t keyCount;
+  char *valueData;
+  CharP values[TEST_VALUE_POOL_SIZE];
+} TestDataPool;
+
+int testDataPoolInit(TestDataPool *pool, size_t keyCount);
+void testDataPoolFree(TestDataPool *pool);
 
 typedef struct {
   size_t *data;
@@ -110,6 +150,9 @@ int   requestDetailed(int fd, CMD *cmds, int size, RequestDiagnostic *diagnostic
 uint64_t testValueHash(const char *data, size_t len);
 int   testRunBatch(int fd, CMD *cmds, int size, const char *phase,
                    size_t batchNumber, TestErrorReport *report);
+int   testRunBatchBuffered(int fd, CMD *cmds, int size, const char *phase,
+                           size_t batchNumber, TestErrorReport *report,
+                           TestBatchBuffers *buffers);
 void  testReportObserved(TestErrorReport *report, const char *step,
                          const char *expected, const char *actual);
 void  testReportPrint(const TestErrorReport *report);

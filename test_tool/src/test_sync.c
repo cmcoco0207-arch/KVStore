@@ -57,6 +57,7 @@ typedef struct {
   size_t mixedCompleted;
   size_t largeWrites;
   size_t sentBytes;
+  TestCommandStat writeStat;
   bool largeMask[SYNC_LARGE_VALUE_SAMPLE_COUNT];
   int started;
   int passed;
@@ -959,8 +960,15 @@ static int sendPhaseCommand(int fd, PhaseStat *phase, CMDType type,
   phase->sentBytes += bytes;
   int timeout = isLarge ? SYNC_LARGE_IO_TIMEOUT_MS : SYNC_IO_TIMEOUT_MS;
   char actual[SYNC_DETAIL_SIZE] = {};
-  if (sendOneWithTimeout(fd, type, key, keyLen, value, valueLen, timeout,
-                         actual, sizeof(actual)) != 0) {
+  TestCommandStat commandStat = {};
+  testStatStart(&commandStat);
+  int result = sendOneWithTimeout(fd, type, key, keyLen, value, valueLen,
+                                  timeout, actual, sizeof(actual));
+  testStatFinish(&commandStat);
+  phase->writeStat.started = 1;
+  phase->writeStat.finished = 1;
+  phase->writeStat.seconds += commandStat.seconds;
+  if (result != 0) {
     char step[SYNC_DETAIL_SIZE];
     snprintf(step, sizeof(step),
              "主机 %s：%s key=%.*s，Value=%zu 字节，已完成普通 %zu/混合 %zu 次",
@@ -972,6 +980,7 @@ static int sendPhaseCommand(int fd, PhaseStat *phase, CMDType type,
                    actual);
     return -1;
   }
+  phase->writeStat.completed++;
   return 0;
 }
 
@@ -1174,7 +1183,7 @@ done:
 static int verifyPhase(int masterFd, SlaveSwitchArg *args, size_t slaveCount,
                         const PhaseStat *phase, size_t fullCount,
                         char *largeValue, PhaseVerify (*results)[2], size_t step,
-                        ErrorReport *errors) {
+                        TestCommandStat *readStat, ErrorReport *errors) {
   char marker[SYNC_KEY_BUFFER_SIZE];
   snprintf(marker, sizeof(marker), "%sEND", phase->keyPrefix);
   char actual[SYNC_DETAIL_SIZE] = {};
@@ -1216,8 +1225,15 @@ static int verifyPhase(int masterFd, SlaveSwitchArg *args, size_t slaveCount,
       allPassed = 0;
       continue;
     }
+    TestCommandStat slaveRead = {};
+    testStatStart(&slaveRead);
     verifyPhaseData(fd, phase, fullCount, largeValue, &results[i][step],
                     slaveLabel, errors);
+    testStatFinish(&slaveRead);
+    readStat->started = 1;
+    readStat->finished = 1;
+    readStat->completed += results[i][step].checked;
+    readStat->seconds += slaveRead.seconds;
     if (!results[i][step].passed)
       allPassed = 0;
     close(fd);
@@ -1266,6 +1282,7 @@ void syncTest(struct sockaddr_in *masterAddr, struct sockaddr_in *slaveAddrs,
       {.name = "正式同步", .keyPrefix = "LIVE_", .mixedPrefix = "LIVE_MIX_",
        .seed = SYNC_LARGE_VALUE_RANDOM_SEED ^ 0x89ABCDEFU, .slots = steadyCount},
   };
+  TestCommandStat fullStat = {}, verifyStats[2] = {};
   pthread_t *tids = NULL;
   bool *threadStarted = NULL;
   SlaveSwitchArg *args = NULL;
@@ -1274,7 +1291,6 @@ void syncTest(struct sockaddr_in *masterAddr, struct sockaddr_in *slaveAddrs,
   int threadsJoined = 0;
   int prepared = 0;
 
-  printf("准备：清空主从数据，写入 %zu 条初始数据\n", fullCount);
   char actual[SYNC_DETAIL_SIZE] = {};
   if (flushConnectedNode(masterFd, actual, sizeof(actual)) != 0) {
     reportObserved(&errors, "准备阶段：主机清理",
@@ -1309,11 +1325,7 @@ void syncTest(struct sockaddr_in *masterAddr, struct sockaddr_in *slaveAddrs,
     if (mixedCapacity() != 0)
       buildLargeValueMask(phases[step].largeMask, mixedCapacity(), phases[step].seed);
   }
-  printf("混合样本：每步 %zu 个 key，大 Value 占样本 %u%%，大小 %u–%u MiB\n",
-         mixedCapacity(), SYNC_LARGE_VALUE_TEST_ENABLED ? SYNC_LARGE_VALUE_PERCENT : 0,
-         SYNC_LARGE_VALUE_MIN_SIZE / (1024U * 1024U),
-         SYNC_LARGE_VALUE_MAX_SIZE / (1024U * 1024U));
-
+  testStatStart(&fullStat);
   for (size_t i = 0; i < fullCount; i++) {
     char key[SYNC_KEY_BUFFER_SIZE], value[SYNC_VALUE_BUFFER_SIZE];
     int keyLen = formatIndexed(key, sizeof(key), "FULL_", i);
@@ -1329,11 +1341,11 @@ void syncTest(struct sockaddr_in *masterAddr, struct sockaddr_in *slaveAddrs,
                          ? "测试数据格式化失败" : actual);
       goto cleanup;
     }
+    fullStat.completed++;
   }
+  testStatFinish(&fullStat);
   prepared = 1;
 
-  printf("[1] 切换期间持续写入（普通 key 池 %zu），所有从机结束切换后核验\n",
-         incrCount);
   phases[0].started = 1;
   for (size_t i = 0; i < slaveCount; i++) {
     char slaveLabel[64];
@@ -1443,7 +1455,7 @@ void syncTest(struct sockaddr_in *masterAddr, struct sockaddr_in *slaveAddrs,
                    "普通写入完成 0 条，本轮未覆盖切换期");
   int largeCovered = largeCoverageOK(&phases[0], &errors);
   int verified = verifyPhase(masterFd, args, slaveCount, &phases[0], fullCount,
-                             largeValue, results, 0, &errors);
+                             largeValue, results, 0, &verifyStats[0], &errors);
   phases[0].passed = switchesOK && covered && largeCovered && verified == 1;
   if (verified < 0)
     goto cleanup;
@@ -1452,8 +1464,6 @@ void syncTest(struct sockaddr_in *masterAddr, struct sockaddr_in *slaveAddrs,
     goto cleanup;
   }
 
-  printf("[2] 主从关系建立后执行 %zu 次业务操作，穿插混合样本并核验\n",
-         steadyCount);
   phases[1].started = 1;
   size_t rounds = steadyCount > mixedCapacity() ? steadyCount : mixedCapacity();
   for (size_t i = 0; i < rounds; i++) {
@@ -1465,10 +1475,11 @@ void syncTest(struct sockaddr_in *masterAddr, struct sockaddr_in *slaveAddrs,
       goto cleanup;
   }
   verified = verifyPhase(masterFd, args, slaveCount, &phases[1], 0,
-                          largeValue, results, 1, &errors);
+                          largeValue, results, 1, &verifyStats[1], &errors);
   phases[1].passed = verified == 1 && largeCoverageOK(&phases[1], &errors);
 
 cleanup:
+  testStatFinish(&fullStat);
   if (!threadsJoined && tids != NULL && threadStarted != NULL) {
     for (size_t i = 0; i < slaveCount; i++) {
       if (threadStarted[i])
@@ -1485,39 +1496,15 @@ cleanup:
   int restored = restoreEnvironment(masterAddr, slaveAddrs, slaveCount, &errors) == 0;
 
   printf("\n========== 主从同步测试报告 ==========\n");
-  if (phases[0].started)
-    printf("切换期流量控制：%s；估算写入 %zu/%u 字节%s\n",
-           flowLimited ? "下次写入将超限，已停写并继续等待切换" : "未触发停写",
-           phases[0].sentBytes, SYNC_TRANSITION_MAX_BYTES,
-           flowLimited ? "（限额本身不判定失败）" : "");
-  for (size_t step = 0; step < 2; step++) {
-    const PhaseStat *phase = &phases[step];
-    printf("%s：%s；业务完成 %zu，混合写入 %zu（大 Value %zu）\n",
-           phase->name, !phase->started ? "未执行" : phase->passed ? "通过" : "失败",
-           phase->completed, phase->mixedCompleted, phase->largeWrites);
-  }
-  if (results != NULL) {
-    for (size_t i = 0; i < slaveCount; i++) {
-      char slaveLabel[64];
-      formatSlaveLabel(slaveLabel, sizeof(slaveLabel), i + 1, &slaveAddrs[i]);
-      const char *switchStatus = threadStarted == NULL || !threadStarted[i]
-          ? "未开始" : args[i].ok ? "成功" : "失败";
-      printf("%s：切换 %s；", slaveLabel, switchStatus);
-      for (size_t step = 0; step < 2; step++) {
-        PhaseVerify *result = &results[i][step];
-        if (!result->started)
-          printf("步骤%zu 未核验%s", step + 1, step == 0 ? "；" : "\n");
-        else
-          printf("步骤%zu %zu/%zu（大 Value %zu/%zu）%s", step + 1,
-                 result->hits, result->expected, result->largeHits,
-                 result->largeExpected, step == 0 ? "；" : "\n");
-      }
-    }
-  }
-  printf("环境恢复：%s\n", restored ? "成功" : "失败");
-  printf("最终结果：%s\n",
-         prepared && phases[0].passed && phases[1].passed && restored ? "通过" : "失败");
-  printErrorReport(&errors);
+  testStatPrint("初始 SET", &fullStat);
+  testStatPrint("切换期主机写入", &phases[0].writeStat);
+  testStatPrint("切换期从机核验 GET", &verifyStats[0]);
+  testStatPrint("正式同步主机写入", &phases[1].writeStat);
+  testStatPrint("正式同步从机核验 GET", &verifyStats[1]);
+  int success = prepared && phases[0].passed && phases[1].passed && restored;
+  printf("最终结果：%s\n", success ? "通过" : "失败");
+  if (!success)
+    printErrorReport(&errors);
   free(tids);
   free(threadStarted);
   free(args);

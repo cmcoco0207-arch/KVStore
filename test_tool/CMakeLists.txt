@@ -18,7 +18,6 @@ set(INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/include)
 set(SOURCES src/main.c
 			src/resp.c
 			src/test_common.c
-			src/test_perf.c
 			src/test_memory.c
 			src/test_store.c
 			src/test_sync.c)

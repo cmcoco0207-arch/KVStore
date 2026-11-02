@@ -1,31 +1,31 @@
+#define _GNU_SOURCE
 #include "base.h"
 #include "kvlog.h"
 #include "protocol.h"
 #include "resp.h"
 #include <arpa/inet.h>
-#include <poll.h>
-#include <pthread.h>
-#include <sched.h>
-#include <stdbool.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/socket.h>
-#include <time.h>
-#define _GNU_SOURCE
 #include <ctype.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <linux/bpf.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../include/aof.h"
@@ -64,8 +64,9 @@ pid_t g_syncAppPid = -1; // 同步进程的pid
 
 static int g_startupConsoleFd = -1;
 static pid_t g_serverPid;
+static volatile sig_atomic_t g_serviceReady;
 static char g_configWarning[128];
-static int g_allocatorConfigError;//记录配置文件中是否配置了错误的选项
+static int g_allocatorConfigError; // 记录配置文件中是否配置了错误的选项
 
 static void lockPoolBeforeFork(void) { lockMemPoolForFork(&kv_memPool); }
 static void unlockPoolAfterFork(void) { unlockMemPoolAfterFork(&kv_memPool); }
@@ -1241,8 +1242,7 @@ static int doCMD(ProtocolCMD *cmd, CharP *reply) {
     }
     if (ret == 0 && _config.aofStatus == 1) {
       AOFLog log = {};
-      if (serializeProtocolCMD(cmd, &log.buffer, &log.size) != 0 ||
-          appendLog(&g_aofTool, &log) != 0) {
+      if (serializeProtocolCMD(cmd, &log.buffer, &log.size) != 0 || appendLog(&g_aofTool, &log) != 0) {
         free(log.buffer);
         log_error("AOF SET append failed key_len=%d value_len=%d",
                   cmd->keyLen, cmd->valueLen);
@@ -1266,8 +1266,7 @@ static int doCMD(ProtocolCMD *cmd, CharP *reply) {
     }
     if (ret == 0 && _config.aofStatus == 1) {
       AOFLog log = {};
-      if (serializeProtocolCMD(cmd, &log.buffer, &log.size) != 0 ||
-          appendLog(&g_aofTool, &log) != 0) {
+      if (serializeProtocolCMD(cmd, &log.buffer, &log.size) != 0 || appendLog(&g_aofTool, &log) != 0) {
         free(log.buffer);
         log_error("AOF DEL append failed key_len=%d", cmd->keyLen);
         ret = eOprError;
@@ -1771,6 +1770,7 @@ static int init_kvengine(void) {
   launchUDS();
   if (_config.udsServerFd <= 0) {
     fprintf(stderr, "Launch uds fail\n");
+    return -1;
   } else {
     // 启动同步进程
     memset(_config.pinMapPath, 0, 64);
@@ -1791,8 +1791,12 @@ static int init_kvengine(void) {
     // 获取pin map fd
     if (access(_config.pinMapPath, F_OK) == 0) {
       g_pinMapFd = getPinMapFd();
-      if (g_pinMapFd >= 0)
-        printf("sync app ready, fd=%d\n", g_pinMapFd);
+      if (g_pinMapFd < 0) {
+        fprintf(stderr, "Open sync app BPF map failed\n");
+        cleaupSyncAppProcess(g_syncAppPid);
+        return -1;
+      }
+      printf("sync app ready, fd=%d\n", g_pinMapFd);
     } else {
       fprintf(stderr, "sync app boot failed\n ");
       exit(-1);
@@ -1838,7 +1842,20 @@ static void dest_kvengine(void) {
   // closeSyncTool(&g_sync);
 }
 
-static void printConfig(const char *configFile) {
+static int usesJemallocMalloc(void) {
+  void *mallocSymbol = dlsym(RTLD_DEFAULT, "malloc");
+  void *freeSymbol = dlsym(RTLD_DEFAULT, "free");
+  void *jemallocSymbol = dlsym(RTLD_DEFAULT, "malloc_stats_print");
+  Dl_info mallocInfo = {}, freeInfo = {}, jemallocInfo = {};
+  return mallocSymbol != NULL && freeSymbol != NULL && jemallocSymbol != NULL
+         && dladdr(mallocSymbol, &mallocInfo) != 0
+         && dladdr(freeSymbol, &freeInfo) != 0
+         && dladdr(jemallocSymbol, &jemallocInfo) != 0
+         && mallocInfo.dli_fbase == jemallocInfo.dli_fbase
+         && freeInfo.dli_fbase == jemallocInfo.dli_fbase;
+}
+
+static void printConfig(const char *configFile, int jemallocActive) {
   printf("configFile:%s\n", configFile);
   printf("startPort:%d\n", _config.startPort);
   printf("portCount:%d\n", _config.portCount);
@@ -1849,11 +1866,19 @@ static void printConfig(const char *configFile) {
   printf("kvdb:%s\n", _config.kvdb);
   printf("consoleOutput:%d\n", _config.consoleOutput);
   printf("allocatorMode:%d\n", _config.allocatorMode);
+  printf("mallocBackend:%s\n", jemallocActive ? "jemalloc" : "system malloc");
+}
+
+static void printWelcome(void) {
+  if (g_startupConsoleFd >= 0) {
+    dprintf(g_startupConsoleFd, "Welcome\n");
+    g_serviceReady = 1;
+  }
 }
 
 static void printGoodbye(void) {
   // 防止子进程退出时打印 Goodbye，影响父进程
-  if (getpid() == g_serverPid && g_startupConsoleFd >= 0) {
+  if (getpid() == g_serverPid && g_startupConsoleFd >= 0 && g_serviceReady) {
     fflush(stdout);
     fflush(stderr);
     dprintf(g_startupConsoleFd, "Goodbye\n");
@@ -1863,7 +1888,7 @@ static void printGoodbye(void) {
 }
 
 static void stopSignalHandler(int signalValue) {
-  if (getpid() == g_serverPid && g_startupConsoleFd >= 0)
+  if (getpid() == g_serverPid && g_startupConsoleFd >= 0 && g_serviceReady)
     write(g_startupConsoleFd, "Goodbye\n", sizeof("Goodbye\n") - 1);
   // SA_RESETHAND 已恢复默认处理；返回后由该信号终止进程。
   kill(getpid(), signalValue);
@@ -2016,7 +2041,6 @@ static void initConfig(char *configFile) {
   }
 
   memset(g_slaveDevs, 0, sizeof(g_slaveDevs));
-
 }
 
 int main(int argc, char *argv[]) {
@@ -2043,8 +2067,8 @@ int main(int argc, char *argv[]) {
     return -1;
   }
 
-  printConfig(argv[1]);
-  printf("Welcome\n");
+  int jemallocActive = usesJemallocMalloc();
+  printConfig(argv[1], jemallocActive);
 
   int port = _config.startPort;
   int logReady = kvsLogInit("kvstore_server", (unsigned)port);
@@ -2063,24 +2087,22 @@ int main(int argc, char *argv[]) {
   stopAction.sa_handler = stopSignalHandler;
   sigemptyset(&stopAction.sa_mask);
   stopAction.sa_flags = SA_RESETHAND;
-  if (sigaction(SIGINT, &stopAction, NULL) != 0 ||
-      sigaction(SIGTERM, &stopAction, NULL) != 0) {
+  if (sigaction(SIGINT, &stopAction, NULL) != 0 || sigaction(SIGTERM, &stopAction, NULL) != 0) {
     perror("sigaction stop signal failed");
     return -1;
   }
 
-  void *jemallocHandle = dlsym(RTLD_DEFAULT, "malloc_stats_print");
   if (_config.allocatorMode == 1) {
     creatMemPool(&kv_memPool, 128);
     int atForkResult = pthread_atfork(lockPoolBeforeFork, unlockPoolAfterFork,
-                                     unlockPoolAfterFork);//防止死锁
+                                      unlockPoolAfterFork); // 防止死锁
     if (atForkResult != 0) {
       fprintf(stderr, "Memory pool fork hook failed: %s\n", strerror(atForkResult));
       destroyMemPool(&kv_memPool);
       return -1;
     }
     printf("Allocator: internal pool (kvs_malloc/kvs_free)\n");
-  } else if (jemallocHandle != NULL) {
+  } else if (jemallocActive) {
     printf("Allocator: jemalloc\n");
   } else {
     printf("Allocator: system malloc\n");
@@ -2111,9 +2133,14 @@ int main(int argc, char *argv[]) {
   }
 
   registerEventInputCB(kvsEventCB);
+  int serverResult = 0;
 #if (NETWORK_SELECT == NETWORK_REACTOR)
   registerConnectionCloseCB(onConnectionClosed);
-  reactor_start(port, msgInputCB); //
+  serverResult = reactor_init(port, msgInputCB);
+  if (serverResult == 0) {
+    printWelcome();
+    serverResult = reactor_run();
+  }
 #elif (NETWORK_SELECT == NETWORK_PROACTOR)
   ntyco_start(port, kvs_protocol);
 #elif (NETWORK_SELECT == NETWORK_NTYCO)
@@ -2125,5 +2152,5 @@ int main(int argc, char *argv[]) {
     destroyMemPool(&kv_memPool);
   printf("Exit Server\n");
 
-  return 0;
+  return serverResult;
 }
