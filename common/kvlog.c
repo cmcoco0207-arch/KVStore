@@ -49,9 +49,18 @@ int kvsLogInit(const char *component, unsigned port) {
   if (mkdir(dir, 0755) != 0 && errno != EEXIST)
     return -1;
 
+  time_t startedAt = time(NULL);
+  struct tm local = {};
+  char startedAtText[32];
+  if (startedAt == (time_t)-1 || localtime_r(&startedAt, &local) == NULL ||
+      strftime(startedAtText, sizeof(startedAtText), "%Y-%m-%d_%H-%M-%S", &local) == 0) {
+    errno = EINVAL;
+    return -1;
+  }
+
   char path[PATH_MAX];
-  int length = snprintf(path, sizeof(path), "%s/%s_%u_%ld.log", dir,
-                        component, port, (long)getpid());
+  int length = snprintf(path, sizeof(path), "%s/%s_%u_%s_%ld.log", dir,
+                        component, port, startedAtText, (long)getpid());
   if (length < 0 || (size_t)length >= sizeof(path)) {
     errno = ENAMETOOLONG;
     return -1;
@@ -82,21 +91,21 @@ int kvsLogRouteStdioToFile(void) {
 
   fflush(stdout);
   fflush(stderr);
-  int savedStdout = dup(STDOUT_FILENO);
-  if (savedStdout < 0)
-    return -1;
-
   int logFd = fileno(g_logFile);
   if (dup2(logFd, STDOUT_FILENO) < 0) {
-    close(savedStdout);
+    int savedErrno = errno;
+    log_error("log redirect: dup2 stdout failed: %s", strerror(savedErrno));
+    errno = savedErrno;
     return -1;
   }
   if (dup2(logFd, STDERR_FILENO) < 0) {
-    dup2(savedStdout, STDOUT_FILENO);
-    close(savedStdout);
+    int savedErrno = errno;
+    log_error("log redirect: dup2 stderr failed: %s", strerror(savedErrno));
+    errno = savedErrno;
     return -1;
   }
-  close(savedStdout);
+  clearerr(stdout);
+  clearerr(stderr);
   setvbuf(stdout, NULL, _IONBF, 0);
   return 0;
 }

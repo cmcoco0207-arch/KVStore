@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdatomic.h>
 
 typedef struct Buffer {
