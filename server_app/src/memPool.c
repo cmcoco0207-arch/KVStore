@@ -7,20 +7,27 @@
 #include <string.h>
 
 #define Attempts 25
+#define MIN_BLOCK_COUNT 16
+
+static const size_t classSizes[MEM_CLASS_COUNT] = {
+    16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192};
+
+/* 头部本身按 max_align_t 对齐，返回给调用方的地址也保持 malloc 对齐。 */
+struct PoolHeader {
+  _Alignas(max_align_t) struct PoolHeader *next;
+  unsigned char classIndex;
+};
 
 static void lockMemClass(MemPool *pool, uint index) {
-
   while (1) {
     for (int i = 0; i < Attempts; i++) {
       bool expected = false;
       if (atomic_compare_exchange_weak_explicit(&pool->memLock[index],
-                                                &expected,
-                                                true,
+                                                &expected, true,
                                                 memory_order_acquire,
                                                 memory_order_relaxed))
         return;
     }
-
     while (atomic_load_explicit(&pool->memLock[index], memory_order_relaxed))
       sched_yield();
   }
@@ -31,191 +38,150 @@ static void unlockMemClass(MemPool *pool, uint index) {
 }
 
 void lockMemPoolForFork(MemPool *memPool) {
-  for (uint i = 0; i < 10; i++)
+  for (uint i = 0; i < MEM_CLASS_COUNT; i++)
     lockMemClass(memPool, i);
 }
 
 void unlockMemPoolAfterFork(MemPool *memPool) {
-  for (uint i = 10; i > 0; i--)
+  for (uint i = MEM_CLASS_COUNT; i > 0; i--)
     unlockMemClass(memPool, i - 1);
 }
 
-void creatMemBlock(MemBlock *memBlock) {
-  memBlock->nextBlock = NULL;
-  memBlock->blcokP = malloc(memBlock->count * memBlock->singleSie);
-  assert(memBlock->blcokP != NULL);
-
-  memset(memBlock->blcokP, 0, memBlock->count * memBlock->singleSie);
-  memBlock->freeMemHead = memBlock->blcokP;
-
-  char *currentPos = memBlock->blcokP;
-  for (uint i = 0; i < memBlock->count - 1; i++) {
-    void *nextP = currentPos + memBlock->singleSie;
-    *(void **)currentPos = nextP;
-    currentPos = nextP;
+static int addMemBlock(MemPool *pool, uint index) {
+  const uint count = pool->batchCounts[index];
+  const size_t slotSize = sizeof(PoolHeader) + classSizes[index];
+  if (count == 0) {
+    return -1;
   }
+
+  MemBlock *block = malloc(sizeof(*block));
+  if (block == NULL)
+    return -1;
+  block->blockP = malloc((size_t)count * slotSize);
+  if (block->blockP == NULL) {
+    free(block);
+    return -1;
+  }
+  block->count = count;
+  block->nextBlock = NULL;
+
+  PoolHeader *head = NULL;
+  PoolHeader *tail = NULL;
+  for (uint i = 0; i < count; i++) {
+    PoolHeader *slot = (PoolHeader *)((char *)block->blockP + (size_t)i * slotSize);
+    slot->next = NULL;
+    slot->classIndex = (unsigned char)index;
+    if (tail != NULL)
+      tail->next = slot;
+    else
+      head = slot;
+    tail = slot;
+  }
+  tail->next = pool->freeHeads[index];
+  pool->freeHeads[index] = head;
+
+  if (pool->blockTails[index] != NULL)
+    pool->blockTails[index]->nextBlock = block;
+  else
+    pool->memBlocks[index] = block;
+  pool->blockTails[index] = block;
+  return 0;
 }
 
-void freeMemBlock(MemBlock *memBlock) {
-  MemBlock *nodeBlock = memBlock;
-  while (nodeBlock != NULL) {
-    MemBlock *next = nodeBlock->nextBlock;
-    free(nodeBlock->blcokP);
-    free(nodeBlock);
-    nodeBlock = next;
+int creatMemPool(MemPool *memPool, uint preassignCount) {
+  if (memPool == NULL) {
+    return -1;
   }
-  memBlock = NULL;
-}
-
-void creatMemPool(MemPool *memPool, uint preassignCount) {
+  memset(memPool, 0, sizeof(*memPool));
   if (preassignCount == 0)
-    preassignCount = 1;
-  for (uint i = 0; i < 10; i++)
+    preassignCount = MIN_BLOCK_COUNT;
+
+  for (uint i = 0; i < MEM_CLASS_COUNT; i++) {
     atomic_init(&memPool->memLock[i], false);
-
-  memPool->mem16 = (MemBlock *)malloc(sizeof(MemBlock));
-  memPool->mem16->singleSie = 16;
-  memPool->mem16->count = preassignCount;
-  creatMemBlock(memPool->mem16);
-
-  memPool->mem32 = (MemBlock *)malloc(sizeof(MemBlock));
-  memPool->mem32->singleSie = 32;
-  memPool->mem32->count = preassignCount;
-  creatMemBlock(memPool->mem32);
-
-  memPool->mem64 = (MemBlock *)malloc(sizeof(MemBlock));
-  memPool->mem64->singleSie = 64;
-  memPool->mem64->count = preassignCount;
-  creatMemBlock(memPool->mem64);
-
-  memPool->mem128 = (MemBlock *)malloc(sizeof(MemBlock));
-  memPool->mem128->singleSie = 128;
-  memPool->mem128->count = preassignCount;
-  creatMemBlock(memPool->mem128);
-
-  memPool->mem256 = (MemBlock *)malloc(sizeof(MemBlock));
-  memPool->mem256->singleSie = 256;
-  memPool->mem256->count = preassignCount;
-  creatMemBlock(memPool->mem256);
-
-  memPool->mem512 = (MemBlock *)malloc(sizeof(MemBlock));
-  memPool->mem512->singleSie = 512;
-  memPool->mem512->count = preassignCount;
-  creatMemBlock(memPool->mem512);
-
-  memPool->mem1024 = (MemBlock *)malloc(sizeof(MemBlock));
-  memPool->mem1024->singleSie = 1024;
-  memPool->mem1024->count = preassignCount;
-  creatMemBlock(memPool->mem1024);
-
-  memPool->mem2048 = (MemBlock *)malloc(sizeof(MemBlock));
-  memPool->mem2048->singleSie = 2048;
-  memPool->mem2048->count = preassignCount;
-  creatMemBlock(memPool->mem2048);
-
-  memPool->mem4096 = (MemBlock *)malloc(sizeof(MemBlock));
-  memPool->mem4096->singleSie = 4096;
-  memPool->mem4096->count = preassignCount;
-  creatMemBlock(memPool->mem4096);
-
-  memPool->mem8192 = (MemBlock *)malloc(sizeof(MemBlock));
-  memPool->mem8192->singleSie = 8192;
-  memPool->mem8192->count = preassignCount > 1 ? preassignCount / 2 : 1;
-  creatMemBlock(memPool->mem8192);
-
-  memPool->memBlocks[0] = memPool->mem16;
-  memPool->memBlocks[1] = memPool->mem32;
-  memPool->memBlocks[2] = memPool->mem64;
-  memPool->memBlocks[3] = memPool->mem128;
-  memPool->memBlocks[4] = memPool->mem256;
-  memPool->memBlocks[5] = memPool->mem512;
-  memPool->memBlocks[6] = memPool->mem1024;
-  memPool->memBlocks[7] = memPool->mem2048;
-  memPool->memBlocks[8] = memPool->mem4096;
-  memPool->memBlocks[9] = memPool->mem8192;
+    memPool->batchCounts[i] = (i == MEM_CLASS_COUNT - 1 && preassignCount > 1)
+                                  ? preassignCount / 2
+                                  : preassignCount; // 最后一档块太大了，减半分配
+  }
+  for (uint i = 0; i < MEM_CLASS_COUNT; i++) {
+    if (addMemBlock(memPool, i) != 0) {
+      destroyMemPool(memPool);
+      return -1;
+    }
+  }
+  return 0;
 }
 
 void destroyMemPool(MemPool *memPool) {
   if (memPool == NULL)
     return;
-  /* 调用方需先停止使用该池的线程；加锁只保护正在遍历的链表。 */
-  for (uint i = 0; i < 10; i++) {
+
+  for (uint i = 0; i < MEM_CLASS_COUNT; i++) {
     lockMemClass(memPool, i);
-    freeMemBlock(memPool->memBlocks[i]);
+    MemBlock *block = memPool->memBlocks[i];
+    while (block != NULL) {
+      MemBlock *next = block->nextBlock;
+      free(block->blockP);
+      free(block);
+      block = next;
+    }
     memPool->memBlocks[i] = NULL;
+    memPool->blockTails[i] = NULL;
+    memPool->freeHeads[i] = NULL;
     unlockMemClass(memPool, i);
   }
-  memPool->mem16 = memPool->mem32 = memPool->mem64 = NULL;
-  memPool->mem128 = memPool->mem256 = memPool->mem512 = NULL;
-  memPool->mem1024 = memPool->mem2048 = memPool->mem4096 = NULL;
-  memPool->mem8192 = NULL;
 }
 
-void *mallocFromMemPool(MemPool *memPool, uint size) {
-  if (memPool == NULL) {
+void *mallocFromMemPool(MemPool *memPool, size_t size) {
+  if (memPool == NULL)
     return NULL;
-  }
-  if (size > 8192) {
-    return malloc(size);
-  }
-  MemBlock *memBlock = NULL;
-  uint index = 0;
-  for (uint i = 0; i < 10; i++) {
-    memBlock = memPool->memBlocks[i];
-    assert(memBlock != NULL);
-    if (size <= memBlock->singleSie) {
-      index = i;
-      break;
-    }
-  }
-  lockMemClass(memPool, index);
-  MemBlock *tail = memBlock;
-  while (memBlock != NULL) {
-    if (memBlock->freeMemHead != NULL) {
-      break;
-    }
-    tail = memBlock;
-    memBlock = memBlock->nextBlock;
-  }
-  if (memBlock == NULL) {
-    memBlock = (MemBlock *)malloc(sizeof(MemBlock));
-    if (memBlock == NULL) {
-      unlockMemClass(memPool, index);
+
+  if (size > classSizes[MEM_CLASS_COUNT - 1]) {
+    if (size > SIZE_MAX - sizeof(PoolHeader)) {
       return NULL;
     }
-    memBlock->count = tail->count;
-    memBlock->singleSie = tail->singleSie;
-    creatMemBlock(memBlock);
-    tail->nextBlock = memBlock;
+    PoolHeader *slot = malloc(sizeof(PoolHeader) + size);
+    if (slot == NULL)
+      return NULL;
+    slot->classIndex = MEM_CLASS_COUNT;
+    return slot + 1;
   }
-  void *p = memBlock->freeMemHead;
-  memBlock->freeMemHead = *(void **)p;
+
+  uint index = 0;
+  while (size > classSizes[index])
+    index++;
+
+  lockMemClass(memPool, index);
+  if (memPool->freeHeads[index] == NULL
+      && addMemBlock(memPool, index) != 0) {
+    unlockMemClass(memPool, index);
+    return NULL;
+  }
+  PoolHeader *slot = memPool->freeHeads[index];
+  memPool->freeHeads[index] = slot->next;
   unlockMemClass(memPool, index);
-  return p;
+  return slot + 1;
 }
 
 void freeFromMemPool(MemPool *memPool, void *p) {
   if (memPool == NULL
-      || p == NULL) {
+      || p == NULL)
+    return;
+
+  PoolHeader *slot = (PoolHeader *)p - 1;
+  uint index = slot->classIndex;
+
+  if (index > MEM_CLASS_COUNT) {
+    assert(0 && "freeFromMemPool: invalid pointer");
     return;
   }
-  for (uint i = 0; i < 10; i++) {
-    lockMemClass(memPool, i);
-    MemBlock *memBlock = memPool->memBlocks[i];
-    while (memBlock != NULL) {
-      void *endP = (char *)memBlock->blcokP + memBlock->count * memBlock->singleSie;
-      if ((uintptr_t)p >= (uintptr_t)memBlock->blcokP
-          && (uintptr_t)p < (uintptr_t)endP
-          && ((uintptr_t)p - (uintptr_t)memBlock->blcokP) % memBlock->singleSie == 0) {
-        memset(p, 0, memBlock->singleSie);
-        *(void **)p = memBlock->freeMemHead;
-        memBlock->freeMemHead = p;
-        unlockMemClass(memPool, i);
-        return;
-      }
-      memBlock = memBlock->nextBlock;
-    }
-    unlockMemClass(memPool, i);
+
+  if (index == MEM_CLASS_COUNT) {
+    free(slot);
+    return;
   }
-  free(p);
+
+  lockMemClass(memPool, index);
+  slot->next = memPool->freeHeads[index];
+  memPool->freeHeads[index] = slot;
+  unlockMemClass(memPool, index);
 }

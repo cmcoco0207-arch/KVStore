@@ -6,8 +6,8 @@ int _exitKV = 0;
 MemPool kv_memPool = {};
 
 void* kvs_malloc(size_t size) {
-	if (_config.allocatorMode == 1 && size <= 8192)
-		return mallocFromMemPool(&kv_memPool, (uint)size);
+	if (_config.allocatorMode == 1)
+		return mallocFromMemPool(&kv_memPool, size);
 	return malloc(size);
 }
 

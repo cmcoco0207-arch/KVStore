@@ -1865,8 +1865,13 @@ static void printConfig(const char *configFile, int jemallocActive) {
   printf("grade:%d\n", _config.grade);
   printf("kvdb:%s\n", _config.kvdb);
   printf("consoleOutput:%d\n", _config.consoleOutput);
-  printf("allocatorMode:%d\n", _config.allocatorMode);
-  printf("mallocBackend:%s\n", jemallocActive ? "jemalloc" : "system malloc");
+  if (jemallocActive == 1) {
+    printf("mallocBackend:%s\n", "jemalloc");
+  } else if (_config.allocatorMode == 1) {
+    printf("mallocBackend:%s\n", "Internal Memory Pool");
+  } else {
+    printf("mallocBackend:%s\n", "system malloc");
+  }
 }
 
 static void printWelcome(void) {
@@ -2093,7 +2098,10 @@ int main(int argc, char *argv[]) {
   }
 
   if (_config.allocatorMode == 1) {
-    creatMemPool(&kv_memPool, 128);
+    if (creatMemPool(&kv_memPool, 20480) != 0) {
+      fprintf(stderr, "Memory pool initialization failed: %s\n", strerror(errno));
+      return -1;
+    }
     int atForkResult = pthread_atfork(lockPoolBeforeFork, unlockPoolAfterFork,
                                       unlockPoolAfterFork); // 防止死锁
     if (atForkResult != 0) {
