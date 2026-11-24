@@ -6,7 +6,7 @@ set(INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 set(SOURCES src/aof.c
 			${CMAKE_SOURCE_DIR}/common/kvlog.c
-			${CMAKE_SOURCE_DIR}/third_party/log.c/log.c
+			${CMAKE_SOURCE_DIR}/third_party/logc/log.c
 			src/base.c
 			src/dispatcher.c
 			# src/distributed.c
@@ -21,7 +21,8 @@ set(SOURCES src/aof.c
 			src/resp.c
 			src/serialize.c
 			src/syncTool.c
-			src/helperFun.c)
+			src/helperFun.c
+			src/rdma.c)
 
 add_executable(kvstore_server ${SOURCES})
 
@@ -32,10 +33,12 @@ target_compile_options(kvstore_server PRIVATE
 )
 
 target_include_directories(kvstore_server PRIVATE ${INCLUDE_DIRS}
-    ${CMAKE_SOURCE_DIR}/common ${CMAKE_SOURCE_DIR}/third_party/log.c)
+    ${CMAKE_SOURCE_DIR}/common)
 
 target_link_libraries(kvstore_server PRIVATE
     Threads::Threads
     dl
+	rdmacm
+	ibverbs
     ${URING_LIB}
 )

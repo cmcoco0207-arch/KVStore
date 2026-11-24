@@ -1,3 +1,4 @@
+#include "kvlog.h"
 #include "../include/aof.h"
 
 #include <errno.h>
@@ -175,7 +176,7 @@ static void *doRun(void *arg)
 			free(logs[i].buffer);
 		if (result != 0)
 		{
-			fprintf(stderr, "AOF write failed: %s\n", strerror(-result));
+			LOG_ERROR("AOF write failed: %s", strerror(-result));
 			pthread_mutex_lock(&aofTool->mutex);
 			aofTool->failed = 1;
 			aofTool->flag = 2;
@@ -196,13 +197,13 @@ int creatAOFTool(AOFTool *aofTool, char *fileName, size_t queueSize)
 
 	if (initQueue(&aofTool->aofQueue, alignUpper(queueSize)) != 0)
 	{
-		printf("Failed to initialize the AOF queue\n");
+		LOG_ERROR("Failed to initialize the AOF queue");
 		return -1;
 	}
 	if (io_uring_queue_init(URingQueueSize, &aofTool->ring, 0) != 0)
 	{
 		destroyQueue(&aofTool->aofQueue);
-		printf("Failed to initialize the AOF io_uring\n");
+		LOG_ERROR("Failed to initialize the AOF io_uring");
 		return -1;
 	}
 	aofTool->logFd = open(fileName, O_WRONLY | O_CREAT | O_APPEND, 0644);
@@ -210,7 +211,7 @@ int creatAOFTool(AOFTool *aofTool, char *fileName, size_t queueSize)
 	{
 		destroyQueue(&aofTool->aofQueue);
 		io_uring_queue_exit(&aofTool->ring);
-		printf("Failed to open the AOF log file\n");
+		LOG_ERROR("Failed to open the AOF log file");
 		return -1;
 	}
 
@@ -240,7 +241,7 @@ int destroyAOFTool(AOFTool *aofTool)
 	pthread_join(aofTool->thread, NULL);
 	int failed = aofTool->failed;
 	if (fsync(aofTool->logFd) != 0) {
-		fprintf(stderr, "AOF fsync failed: %s\n", strerror(errno));
+		LOG_ERROR("AOF fsync failed: %s", strerror(errno));
 		failed = 1;
 	}
 	destroyQueue(&aofTool->aofQueue);

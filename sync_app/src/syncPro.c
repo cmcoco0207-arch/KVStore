@@ -25,19 +25,6 @@ int main(int argc, char **argv) {
     return -1;
   }
 
-  // 处理主进程发来的退出信号
-  struct sigaction action = {};
-  action.sa_handler = exitSignalHandler;
-  sigemptyset(&action.sa_mask);
-  action.sa_flags = 0;
-
-  if (sigaction(SIGTERM, &action, NULL) != 0
-      || sigaction(SIGINT, &action, NULL) != 0) {
-    fprintf(stderr, "Register exit signal failed: %s\n",
-            strerror(errno));
-    return -1;
-  }
-
   const char *serverPath = argv[1];
   pid_t serverPid = atoi(argv[2]);
   const char *udsPath = argv[3];
@@ -49,19 +36,27 @@ int main(int argc, char **argv) {
     if (parsed <= 65535)
       port = (unsigned)parsed;
   }
-  int logReady = kvsLogInit("kvstore_sync", port);
-  if (argc == 6 && strcmp(argv[5], "file") == 0) {
-    if (logReady != 0 || kvsLogRouteStdioToFile() != 0)
-      return -1;
-  } else if (logReady != 0) {
+  int consoleOutput = argc == 5 || strcmp(argv[5], "console") == 0;
+  if (kvsLogInit("kvstore_sync", port, consoleOutput) != 0) {
     fprintf(stderr, "Cannot open sync log file: %s\n", strerror(errno));
+    return -1;
   }
-  log_info("sync app starting server_pid=%ld", (long)serverPid);
 
-  printf("KVStore_Path: %s\n", serverPath);
-  printf("KVStore_Pid: %d\n", serverPid);
-  printf("USD_PATH: %s\n", udsPath);
-  printf("PING MAP Path: %s\n", pingMapPath);
+  // 日志初始化后再注册退出信号，启动错误也经过统一日志入口。
+  struct sigaction action = {};
+  action.sa_handler = exitSignalHandler;
+  sigemptyset(&action.sa_mask);
+  if (sigaction(SIGTERM, &action, NULL) != 0
+      || sigaction(SIGINT, &action, NULL) != 0) {
+    LOG_ERROR("Register exit signal failed: %s", strerror(errno));
+    return -1;
+  }
+  LOG_INFO("sync app starting server_pid=%ld", (long)serverPid);
+
+  LOG_INFO("KVStore_Path: %s", serverPath);
+  LOG_INFO("KVStore_Pid: %d", serverPid);
+  LOG_INFO("USD_PATH: %s", udsPath);
+  LOG_INFO("PING MAP Path: %s", pingMapPath);
 
   // int dbg = 1;
   // int count = 0;
@@ -73,20 +68,16 @@ int main(int argc, char **argv) {
   // }
 
   if (initBPF(serverPath, serverPid, pingMapPath, handleEventCB) != 0) {
-    fprintf(stderr, "initBPF fail\n");
-    log_error("BPF initialization failed server_pid=%ld", (long)serverPid);
+    LOG_ERROR("BPF initialization failed server_pid=%ld", (long)serverPid);
     return -1;
   }
 
- if (initSync(&g_monitorExit, udsPath,
-             queyEnableDev, updateDevState) != 0) {
-  fprintf(stderr, "initSync failed\n");
-  log_error("sync initialization failed server_pid=%ld", (long)serverPid);
-  destroyBPF();
-  return -1;
-}
-  printf("initSync succeed\n");
-  log_info("sync app ready server_pid=%ld", (long)serverPid);
+  if (initSync(&g_monitorExit, udsPath, queyEnableDev, updateDevState) != 0) {
+    LOG_ERROR("sync initialization failed server_pid=%ld", (long)serverPid);
+    destroyBPF();
+    return -1;
+  }
+  LOG_INFO("sync app ready server_pid=%ld", (long)serverPid);
 
   doBPFRingPoll(&g_syncAppExit, &g_monitorExit);
 
@@ -94,7 +85,6 @@ int main(int argc, char **argv) {
   destroySync();
   destroyBPF();
 
-  printf("sync app exit\n");
-  log_info("sync app exit server_pid=%ld", (long)serverPid);
+  LOG_INFO("sync app exit server_pid=%ld", (long)serverPid);
   return 0;
 }

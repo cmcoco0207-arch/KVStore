@@ -1,3 +1,4 @@
+#include "kvlog.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -24,6 +25,8 @@ typedef int (*msg_handler)(int key, CharP *msg, char **response, int *replyLen);
 
 static msg_handler kvs_handler;
 static void (*connectionCloseCB)(int fd);
+static int watchedReadFd = -1;
+static int (*watchedReadCallback)(int);
 
 void registerConnectionCloseCB(void (*cb)(int fd)) {
   connectionCloseCB = cb;
@@ -123,7 +126,7 @@ int accept_cb(int fd) {
 
   int clientfd = accept(fd, (struct sockaddr *)&clientaddr, &len);
   if (clientfd < 0) {
-    printf("accept errno: %d --> %s\n", errno, strerror(errno));
+    LOG_ERROR("accept errno: %d --> %s", errno, strerror(errno));
     return -1;
   }
 
@@ -181,7 +184,7 @@ int recv_cb(int fd) {
     if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
       return 0;
 
-    fprintf(stderr, "recv fd %d failed: %s\n", fd, strerror(errno));
+    LOG_ERROR("recv fd %d failed: %s", fd, strerror(errno));
     closeConnection(fd);
     return 0;
   }
@@ -230,7 +233,7 @@ int send_cb(int fd) {
           set_event(fd, EPOLLOUT, 0);
           return 0;
         }
-        fprintf(stderr, "send fd %d failed: %s\n", fd, strerror(errno));
+        LOG_ERROR("send fd %d failed: %s", fd, strerror(errno));
         closeConnection(fd);
         return -1;
       }
@@ -260,7 +263,7 @@ int r_init_server(unsigned short port) {
   if (-1 ==
       bind(sockfd, (struct sockaddr *)&servaddr, sizeof(struct sockaddr))) {
     int bindError = errno;
-    printf("bind failed: %s\n", strerror(bindError));
+    LOG_ERROR("bind failed: %s", strerror(bindError));
     close(sockfd);
     errno = bindError;
     return -1;
@@ -268,7 +271,7 @@ int r_init_server(unsigned short port) {
 
   if (listen(sockfd, 1024) != 0) {
     int listenError = errno;
-    printf("listen failed: %s\n", strerror(listenError));
+    LOG_ERROR("listen failed: %s", strerror(listenError));
     close(sockfd);
     errno = listenError;
     return -1;
@@ -276,6 +279,19 @@ int r_init_server(unsigned short port) {
   // printf("listen finshed: %d\n", sockfd); // 3
 
   return sockfd;
+}
+
+int reactor_watch_read_fd(int fd, int (*callback)(int)) {
+  if (fd < 0 || callback == NULL || watchedReadFd >= 0) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (set_event(fd, EPOLLIN, 1) != 0)
+    return -1;
+  // 调用方持有并关闭该 fd，不按客户端连接清理。
+  watchedReadFd = fd;
+  watchedReadCallback = callback;
+  return 0;
 }
 
 int reactor_init(unsigned short port, msg_handler handler) {
@@ -312,7 +328,7 @@ int reactor_init(unsigned short port, msg_handler handler) {
   return 0;
 
 startup_failed:
-  fprintf(stderr, "Reactor startup failed: %s\n", strerror(errno));
+  LOG_ERROR("Reactor startup failed: %s", strerror(errno));
   for (size_t fd = 0; fd < CONNECTION_SIZE; fd++) {
     if (conn_list[fd].fd > 0) {
       close(conn_list[fd].fd);
@@ -335,6 +351,11 @@ int reactor_run(void) {
 
         int connfd = events[i].data.fd;
 
+        if (connfd == watchedReadFd) {
+          watchedReadCallback(connfd);
+          continue;
+        }
+
         if (events[i].events & EPOLLIN) {
           conn_list[connfd].r_action.recv_callback(connfd);
         }
@@ -350,6 +371,10 @@ int reactor_run(void) {
       int nready = epoll_wait(epfd, events, 1024, -1);
       for (int i = 0; i < nready; i++) {
         int connfd = events[i].data.fd;
+        if (connfd == watchedReadFd) {
+          watchedReadCallback(connfd);
+          continue;
+        }
         if (events[i].events & EPOLLOUT)
           conn_list[connfd].send_callback(connfd);
       }

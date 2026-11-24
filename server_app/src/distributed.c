@@ -1,3 +1,4 @@
+#include "kvlog.h"
 #include "../include/distributed.h"
 
 #include <sys/socket.h>
@@ -273,7 +274,7 @@ void createSlaverSyncTool(SyncTool* tool, int ip, short port)
 	int res = connect(fd, (struct sockaddr*)&servaddr, sizeof(struct sockaddr));
 	if (res != 0)
 	{
-		printf("connect master failed: %s\n", strerror(errno));
+		LOG_ERROR("connect master failed: %s", strerror(errno));
 		return;
 	}
 

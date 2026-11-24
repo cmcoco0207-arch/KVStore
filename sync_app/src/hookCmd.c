@@ -1,3 +1,4 @@
+#include "kvlog.h"
 #include <bpf/libbpf.h>
 #include <errno.h>
 #include <sched.h>
@@ -22,6 +23,17 @@ struct ring_buffer *rb = NULL;
 static int g_devPinMap = 0;
 HandleEvent handleEvent;
 SyncInfor *g_syncInfor = NULL;
+
+static int logBpfMessage(enum libbpf_print_level level, const char *format,
+                         va_list args) {
+  int logLevel = KVS_LOG_INFO;
+  if (level == LIBBPF_WARN)
+    logLevel = KVS_LOG_WARN;
+  else if (level == LIBBPF_DEBUG)
+    logLevel = KVS_LOG_DEBUG;
+  kvsLogVWrite(logLevel, __FILE__, __LINE__, format, args);
+  return 0;
+}
 
 int queyEnableDev(SyncSlaveDev *devs) {
   if (devs == NULL || g_syncInfor == NULL)
@@ -86,6 +98,7 @@ int updateDevState(SyncSlaveDev *dev) {
 }
 
 int initBPF(const char *processPath, int serverID, const char *pingMapPath, HandleEvent eventHandler) {
+  libbpf_set_print(logBpfMessage);
 
   // 初始化pin map
   if (pingMapPath == NULL || processPath == NULL) {
@@ -93,7 +106,7 @@ int initBPF(const char *processPath, int serverID, const char *pingMapPath, Hand
   }
   skel = syncPro_bpf__open();
   if (skel == NULL) {
-    fprintf(stderr, "syncPro_bpf__open fail\n");
+    LOG_ERROR("syncPro_bpf__open fail");
     return -1;
   }
 
@@ -102,20 +115,20 @@ int initBPF(const char *processPath, int serverID, const char *pingMapPath, Hand
       BPF_TRACE_UPROBE_MULTI);
 
   if (res != 0) {
-    fprintf(stderr, "set KVModOpr attach type failed: %s\n",
+    LOG_ERROR("set KVModOpr attach type failed: %s",
             strerror(-res));
     return -1;
   }
 
   res = bpf_map__set_pin_path(skel->maps.slave_info, pingMapPath);
   if (res != 0) {
-    fprintf(stderr, "set pin path fail\n");
+    LOG_ERROR("set pin path fail");
     return -1;
   }
 
   res = syncPro_bpf__load(skel);
   if (res != 0) {
-    fprintf(stderr, "syncPro_bpf__load fail\n");
+    LOG_ERROR("syncPro_bpf__load fail");
     return -1;
   }
 
@@ -161,25 +174,25 @@ int initBPF(const char *processPath, int serverID, const char *pingMapPath, Hand
   long err = libbpf_get_error(skel->links.KVModOpr);
   if (err != 0) {
     skel->links.KVModOpr = NULL;
-    fprintf(stderr, "attach KVModOpr uprobe failed: %s\n",
+    LOG_ERROR("attach KVModOpr uprobe failed: %s",
             strerror((int)-err));
     return -1;
   }
   rb = ring_buffer__new(bpf_map__fd(skel->maps.events), handleEvent, NULL, NULL);
 
   if (!rb) {
-    fprintf(stderr, "Failed to create ring buffer\n");
+    LOG_ERROR("Failed to create ring buffer");
     syncPro_bpf__destroy(skel);
     return -1;
   }
   g_syncInfor = calloc(SyncSlaveDevSize, sizeof(SyncInfor));
   if (g_syncInfor == NULL) {
-    fprintf(stderr, "Failed to create sync device index\n");
+    LOG_ERROR("Failed to create sync device index");
     syncPro_bpf__destroy(skel);
     skel = NULL;
     return -1;
   }
-  printf("init succeed\n");
+  LOG_INFO("init succeed");
   return 0;
 }
 
@@ -190,7 +203,7 @@ void destroyBPF() {
   if (skel != NULL) {
     int err = bpf_map__unpin(skel->maps.slave_info, NULL);
     if (err != 0 && err != -ENOENT) {
-      fprintf(stderr, "Failed to unpin slave_info map: %s\n",
+      LOG_ERROR("Failed to unpin slave_info map: %s",
               strerror(-err));
     }
     syncPro_bpf__destroy(skel);
@@ -212,7 +225,7 @@ void doBPFRingPoll(volatile sig_atomic_t *stopFlag, atomic_bool *stop) {
     err = ring_buffer__poll(rb, 10);
     if (err < 0
         && err != -EINTR) {
-      printf("Loop fail: %d\n", err);
+      LOG_ERROR("Loop fail: %d", err);
       break;
     }
   }

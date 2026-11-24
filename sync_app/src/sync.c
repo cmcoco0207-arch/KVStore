@@ -112,7 +112,7 @@ static int queueDequeue(SyncCMDQueue *queue, SyncCMD *data) {
 static int connectTo(int ip, short port) {
   int fd = socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
-    fprintf(stderr, "Failed to create socket: %s\n", strerror(errno));
+    LOG_ERROR("Failed to create socket: %s", strerror(errno));
     return -1;
   }
   struct sockaddr_in addr = {};
@@ -122,7 +122,7 @@ static int connectTo(int ip, short port) {
   addr.sin_addr.s_addr = ip;
 
   if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-    fprintf(stderr, "Failed to connect to slave %s\n", strerror(errno));
+    LOG_ERROR("Failed to connect to slave %s", strerror(errno));
     close(fd);
     return -1;
   }
@@ -168,9 +168,7 @@ static void disableDev(int index, const char *reason) {
     return;
 
   if (reason != NULL) {
-    fprintf(stderr, "Disable slave %d: %s\n",
-            g_syncDevs[index].devId, reason);
-    log_error("bypass disabled slot=%d handle=%d fd=%d queued=%zu pending_replies=%zu reason=%s",
+    LOG_ERROR("bypass disabled slot=%d handle=%d fd=%d queued=%zu pending_replies=%zu reason=%s",
               index, g_syncDevs[index].devId, g_devArray[index].fd,
               g_devArray[index].enable == 1
                   ? syncQueueLength(&g_devArray[index].sendQueue) : 0,
@@ -178,7 +176,7 @@ static void disableDev(int index, const char *reason) {
   }
 
   if (g_syncTool.updateDevState(&g_syncDevs[index]) != 0) {
-    fprintf(stderr, "Failed to clear slave %d: %s\n",
+    LOG_ERROR("Failed to clear slave %d: %s",
             g_syncDevs[index].devId, strerror(errno));
   }
   clearLocalDev(index);
@@ -210,20 +208,19 @@ static int updateDevArray() {
     int fd = connectTo(syncDev->ip, syncDev->port);
 
     if (fd < 0) {
-      fprintf(stderr, "Failed to connect to slave %d\n", syncDev->devId);
-      log_error("bypass connect failed slot=%d handle=%d port=%d errno=%d",
+      LOG_ERROR("bypass connect failed slot=%d handle=%d port=%d errno=%d",
                 i, syncDev->devId, syncDev->port, errno);
       if (g_syncTool.updateDevState(syncDev) != 0) {
-        fprintf(stderr, "Failed to clear slave %d: %s\n",
+        LOG_ERROR("Failed to clear slave %d: %s",
                 syncDev->devId, strerror(errno));
       }
       syncDev->devId = 0; // 标记无效，防止反复去连接
     } else {
       if (syncQueueInit(&dev->sendQueue, BufferQueueSize) != 0) {
-        fprintf(stderr, "Failed to initialize slave send queue\n");
+        LOG_ERROR("Failed to initialize slave send queue");
         close(fd);
         if (g_syncTool.updateDevState(syncDev) != 0) {
-          fprintf(stderr, "Failed to clear slave %d: %s\n",
+          LOG_ERROR("Failed to clear slave %d: %s",
                   syncDev->devId, strerror(errno));
         }
         syncDev->devId = 0;
@@ -236,7 +233,7 @@ static int updateDevArray() {
       dev->pendingACK = 0;
       dev->recvBuffer = NULL;
       dev->recvBufferLen = 0;
-      log_info("bypass connected slot=%d handle=%d port=%d fd=%d",
+      LOG_INFO("bypass connected slot=%d handle=%d port=%d fd=%d",
                i, dev->devId, syncDev->port, fd);
     }
   }
@@ -256,7 +253,7 @@ ssize_t recvAll(int fd, char *buffer, size_t len, unsigned timeoutMs) {
       elapsed = 0; // 收到数据，重置超时计数
     } else if (r == 0) {
       // 对端关闭连接，RDB/copyBuffer 不完整
-      fprintf(stderr, "recvAll: connection closed, expected %zu bytes, got %zu\n", len, totalRecv);
+      LOG_ERROR("recvAll: connection closed, expected %zu bytes, got %zu", len, totalRecv);
       return -1;
     } else {
       // r < 0
@@ -267,12 +264,12 @@ ssize_t recvAll(int fd, char *buffer, size_t len, unsigned timeoutMs) {
         usleep(retryInterval);
         elapsed += retryInterval;
         if (elapsed / 1000 >= timeoutMs) {
-          fprintf(stdout, "recvAll: timeout after %u ms, expected %zu bytes, got %zu\n", elapsed / 1000, len, totalRecv);
+          LOG_ERROR("recvAll: timeout after %u ms, expected %zu bytes, got %zu", elapsed / 1000, len, totalRecv);
           return totalRecv;
         }
       } else {
         // 其他错误
-        fprintf(stderr, "recvAll: recv error: %s\n", strerror(errno));
+        LOG_ERROR("recvAll: recv error: %s", strerror(errno));
         return -1;
       }
     }
@@ -322,7 +319,7 @@ static int syncCMDToString(SyncCMD *cmd, char **msg, size_t *msgLen) {
       keyResp->data.binStrData.data = cmd->key;
     }
   } else {
-    fprintf(stderr, "Unknown operation type: %d\n", cmd->opr);
+    LOG_ERROR("Unknown operation type: %d", cmd->opr);
     return -1;
   }
 
@@ -341,8 +338,7 @@ int handleEventCB(void *ctx, void *data, size_t size) {
 
   // 验证传入的data是否完整
   if (keyLen > size - sizeof(SyncEvent)) {
-    fprintf(stderr, "Captured erroneous data\n");
-    log_error("captured event invalid key_len=%zu event_bytes=%zu", keyLen,
+    LOG_ERROR("captured event invalid key_len=%zu event_bytes=%zu", keyLen,
               size);
     return 0;
   }
@@ -368,8 +364,7 @@ int handleEventCB(void *ctx, void *data, size_t size) {
     free(cmd.value);
     if (!atomic_exchange_explicit(&g_syncTool.cmdQueueOverflow, true,
                                   memory_order_acq_rel)) {
-      fprintf(stderr, "Sync command queue is full, replication is invalid\n");
-      log_error("captured command queue full capacity=%u", SyncQueueSize);
+      LOG_ERROR("captured command queue full capacity=%u", SyncQueueSize);
     }
   }
 
@@ -485,7 +480,7 @@ int queryValue(SyncCMD *cmd) {
   long long deadline = monotonicMilliseconds() + QueryValueTimeoutMs;
   while (pos < msgLen) {
     if (waitSocketEvent(g_syncTool.udsFd, POLLOUT, deadline) != 0) {
-      fprintf(stderr, "wait UDS writable failed: %s\n", strerror(errno));
+      LOG_ERROR("wait UDS writable failed: %s", strerror(errno));
       goto cleanup;
     }
 
@@ -495,10 +490,10 @@ int queryValue(SyncCMD *cmd) {
           || errno == EWOULDBLOCK
           || errno == EAGAIN)
         continue;
-      fprintf(stderr, "send failed: %s\n", strerror(errno));
+      LOG_ERROR("send failed: %s", strerror(errno));
       goto cleanup;
     } else if (ret == 0) {
-      fprintf(stderr, "Connection closed by peer\n");
+      LOG_ERROR("Connection closed by peer");
       goto cleanup;
     } else {
       pos += ret;
@@ -517,7 +512,7 @@ int queryValue(SyncCMD *cmd) {
   static char recvBuffer[1048576] = {}; // 旁路同步都是大Value 直接使用1m的buffer
   while (1) {
     if (waitSocketEvent(g_syncTool.udsFd, POLLIN, deadline) != 0) {
-      fprintf(stderr, "wait UDS readable failed: %s\n", strerror(errno));
+      LOG_ERROR("wait UDS readable failed: %s", strerror(errno));
       break;
     }
 
@@ -527,16 +522,16 @@ int queryValue(SyncCMD *cmd) {
           || errno == EWOULDBLOCK
           || errno == EAGAIN)
         continue;
-      fprintf(stderr, "recv failed: %s\n", strerror(errno));
+      LOG_ERROR("recv failed: %s", strerror(errno));
       break;
     } else if (ret == 0) {
-      fprintf(stderr, "Connection closed by peer\n");
+      LOG_ERROR("Connection closed by peer");
       break;
     } else {
       if (appendQueryValueData(&buffer, &bufferLen, &bufferCapacity,
                                recvBuffer, (size_t)ret)
           != 0) {
-        fprintf(stderr, "Failed to grow query value buffer\n");
+        LOG_ERROR("Failed to grow query value buffer");
         break;
       }
       // 超时按连续无数据时间计算，持续收到大 Value 时继续等待。
@@ -550,7 +545,7 @@ int queryValue(SyncCMD *cmd) {
         if (repyResp.type != eBulkString
             || repyResp.data.binStrData.dataLen == (size_t)-1) {
           freeResp(&repyResp, 0);
-          fprintf(stderr, "Invalid GET response from UDS\n");
+          LOG_ERROR("Invalid GET response from UDS");
           break;
         }
 
@@ -569,7 +564,7 @@ int queryValue(SyncCMD *cmd) {
         break;
       }
       if (analysisResult == -2) {
-        fprintf(stderr, "Invalid RESP response from UDS\n");
+        LOG_ERROR("Invalid RESP response from UDS");
         break;
       }
     }
@@ -716,9 +711,7 @@ static void syncData() {
                                           &replyCount, &errorCount);
 
         if (replyCount > dev->pendingACK) {
-          fprintf(stderr, "Slave %d returned too many responses\n",
-                  g_syncDevs[i].devId);
-          log_error("bypass reply count mismatch slot=%d handle=%d replies=%zu pending=%zu",
+          LOG_ERROR("bypass reply count mismatch slot=%d handle=%d replies=%zu pending=%zu",
                     i, g_syncDevs[i].devId, replyCount, dev->pendingACK);
           recvFailed = 1;
         } else {
@@ -739,9 +732,7 @@ static void syncData() {
         }
 
         if (errorCount != 0) {
-          fprintf(stderr, "Slave %d returned %zu error responses\n",
-                  g_syncDevs[i].devId, errorCount);
-          log_error("bypass error replies slot=%d handle=%d errors=%zu replies=%zu",
+          LOG_ERROR("bypass error replies slot=%d handle=%d errors=%zu replies=%zu",
                     i, g_syncDevs[i].devId, errorCount, replyCount);
           recvFailed = 1;
         }
@@ -882,8 +873,7 @@ static void *doRun(void *arg) {
           && cmd.opr == 1) { // SET 操作但没有 value，查询 value
         // 查询 value
         if (queryValue(&cmd) != 0) {
-          fprintf(stderr, "Query value failed\n");
-          log_error("oversized value query failed key_len=%zu", cmd.keyLen);
+          LOG_ERROR("oversized value query failed key_len=%zu", cmd.keyLen);
           free(cmd.key);
           if (cmd.value)
             free(cmd.value);
@@ -898,8 +888,7 @@ static void *doRun(void *arg) {
       size_t bufferLen = 0;
       res = syncCMDToString(&cmd, &buffer, &bufferLen);
       if (res != 0 || buffer == NULL) {
-        fprintf(stderr, "Failed to convert SyncCMD to string\n");
-        log_error("bypass command serialization failed opr=%u key_len=%zu value_len=%zu",
+        LOG_ERROR("bypass command serialization failed opr=%u key_len=%zu value_len=%zu",
                   cmd.opr, cmd.keyLen, cmd.valueLen);
         free(cmd.key);
         free(cmd.value);
@@ -982,13 +971,13 @@ static void *udsMonitorThread(void *arg) {
     if (ret < 0) {
       if (errno == EINTR)
         continue;
-      fprintf(stderr, "udsMonitor: poll error: %s\n", strerror(errno));
+      LOG_ERROR("udsMonitor: poll error: %s", strerror(errno));
       break;
     }
     if (ret > 0) {
       // POLLHUP: 对端关闭（主进程退出）；POLLERR: 连接异常
       if (pfd.revents & (POLLHUP | POLLERR)) {
-        fprintf(stderr, "UDS disconnected, master died, sync app exit\n");
+        LOG_ERROR("UDS disconnected, master died, sync app exit");
         atomic_store_explicit(exitFlag, true,
                               memory_order_release);
         break;
@@ -1008,7 +997,7 @@ int initSync(atomic_bool *exitFlag, const char *udsPath, int (*queryFun)(SyncSla
   strcpy(unAddr.sun_path, udsPath);
 
   if (connect(g_syncTool.udsFd, (struct sockaddr *)&unAddr, sizeof(struct sockaddr_un)) < 0) {
-    fprintf(stderr, "connect failed: %s\n", strerror(errno));
+    LOG_ERROR("connect failed: %s", strerror(errno));
     return -1;
   }
 

@@ -1,3 +1,4 @@
+#include "kvlog.h"
 #include "../include/helperFun.h"
 #include "base.h"
 #include <arpa/inet.h>
@@ -19,7 +20,7 @@ size_t sendAll(int fd, const char *buffer, size_t length) {
     if (sent == -1) {
       if (errno == EWOULDBLOCK || errno == EAGAIN)
         continue;
-      fprintf(stderr, "Send error: %s\n", strerror(errno));
+      LOG_ERROR("Send error: %s", strerror(errno));
       return -1;
     }
     totalSent += sent;
@@ -42,7 +43,7 @@ ssize_t recvAll(int fd, char *buffer, size_t len, unsigned timeoutMs) {
       elapsed = 0; // 收到数据，重置超时计数
     } else if (r == 0) {
       // 对端关闭连接，RDB/copyBuffer 不完整
-      fprintf(stderr, "recvAll: connection closed, expected %zu bytes, got %zu\n", len, totalRecv);
+      LOG_ERROR("recvAll: connection closed, expected %zu bytes, got %zu", len, totalRecv);
       return -1;
     } else {
       // r < 0
@@ -53,12 +54,12 @@ ssize_t recvAll(int fd, char *buffer, size_t len, unsigned timeoutMs) {
         usleep(retryInterval * 1000);
         elapsed += retryInterval;
         if (elapsed >= timeoutMs) {
-          fprintf(stderr, "recvAll: timeout after %u ms, expected %zu bytes, got %zu\n", elapsed, len, totalRecv);
+          LOG_ERROR("recvAll: timeout after %u ms, expected %zu bytes, got %zu", elapsed, len, totalRecv);
           return -1;
         }
       } else {
         // 其他错误
-        fprintf(stderr, "recvAll: recv error: %s\n", strerror(errno));
+        LOG_ERROR("recvAll: recv error: %s", strerror(errno));
         return -1;
       }
     }
@@ -70,7 +71,7 @@ ssize_t recvAll(int fd, char *buffer, size_t len, unsigned timeoutMs) {
 int connectTo(char *ip, short port) {
   int fd = socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
-    printf("Create socket fail\n");
+    LOG_ERROR("Create socket fail");
     return -1;
   }
   struct sockaddr_in serverAddr = {};
@@ -78,7 +79,7 @@ int connectTo(char *ip, short port) {
   serverAddr.sin_addr.s_addr = inet_addr(ip);
   serverAddr.sin_port = htons(port);
   if (connect(fd, (struct sockaddr *)&serverAddr, sizeof(serverAddr)) < 0) {
-    printf("Connect to master fail\n");
+    LOG_ERROR("Connect to master fail");
     close(fd);
     return -1;
   }
@@ -211,7 +212,7 @@ int startSyncAppProcess(Configuration *config, int *appPid) {
   char path[256] = {};
   ssize_t len = readlink("/proc/self/exe", path, sizeof(path) - 1);
   if (len == -1) {
-    perror("readlink");
+    LOG_ERROR("readlink: %s", strerror(errno));
     return -1;
   }
   path[len] = '\0';
@@ -224,7 +225,7 @@ int startSyncAppProcess(Configuration *config, int *appPid) {
   int pathLen = snprintf(syncAppPath, sizeof(syncAppPath),
                          "%s/kvstore_sync", dirname(appDir));
   if (pathLen < 0 || (size_t)pathLen >= sizeof(syncAppPath)) {
-    fprintf(stderr, "sync_app path is too long\n");
+    LOG_ERROR("sync_app path is too long");
     return -1;
   }
 
@@ -242,12 +243,12 @@ int startSyncAppProcess(Configuration *config, int *appPid) {
           _config.consoleOutput ? "console" : "file",
           NULL);
     // execl 失败
-    fprintf(stderr, "Failed to exec sync_app: %s\n", strerror(errno));
+    LOG_ERROR("Failed to exec sync_app: %s", strerror(errno));
     exit(1);
   } else if (*appPid > 0) {
-    printf("sync_app started, pid=%d\n", *appPid);
+    LOG_INFO("sync_app started, pid=%d", *appPid);
   } else {
-    fprintf(stderr, "fork fail\n");
+    LOG_ERROR("fork fail");
     *appPid = -1;
     return -1;
   }
@@ -257,14 +258,14 @@ int startSyncAppProcess(Configuration *config, int *appPid) {
 void cleaupSyncAppProcess(int appPid) {
 
   if (appPid > 0) {
-    printf("Kill sync app (pid=%d)...\n", appPid);
+    LOG_INFO("Kill sync app (pid=%d)...", appPid);
     kill(appPid, SIGTERM); // 优雅关闭
 
     // 等待最多 1 秒
     int status;
     for (int i = 0; i < 10; i++) {
       if (waitpid(appPid, &status, WNOHANG) > 0) {
-        printf("sync_app exited\n");
+        LOG_INFO("sync_app exited");
         break;
       }
       usleep(100 * 1000);
