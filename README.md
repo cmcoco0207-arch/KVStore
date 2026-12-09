@@ -14,7 +14,7 @@ KVStore 是一个使用 C11 编写的类 Redis 键值存储项目。
 | 网络通信      | 基于 epoll 的 Reactor 模型，使用 RESP 编码请求和响应              |
 | 快照持久化    | 通过子进程生成快照，启动时加载快照数据                            |
 | AOF 模块      | 日志队列、异步写入和 AOF 管理命令，使用 liburing                  |
-| 主从同步      | 快照全量同步、切换期间的写操作缓存，以及建立主从关系后的实时同步  |
+| 主从同步      | RDB 快照通过 RDMA 全量传输，切换期间缓存写操作，随后进行实时同步  |
 | eBPF 辅助同步 | 使用 uprobe 捕获修改操作，通过 BPF ring buffer 将事件交给同步程序 |
 | 内存管理      | 内存池及可选的 jemalloc 接入                                      |
 
@@ -24,19 +24,20 @@ KVStore 是一个使用 C11 编写的类 Redis 键值存储项目。
 
 ### 环境与依赖
 
-- Linux：运行时使用 epoll、eBPF 和 bpffs。
+- Linux：运行时使用 epoll、eBPF、bpffs；主从全量同步还需要 RDMA 设备（可使用软件 RDMA）。
 - Clang：项目采用 C11，以下示例使用 Clang 构建。
 - CMake 3.16 或更新版本。
-- 开发库：liburing、libbpf、libelf、zlib，以及 POSIX 线程支持。
+- 开发库：liburing、libbpf、libelf、zlib、libibverbs、librdmacm，以及 POSIX 线程支持。
 - `redis-cli`：用于下面的基本命令示例。
 
-同步程序使用 libbpf 的 `bpf_program__attach_uprobe_multi` 接口，运行环境需要支持 multi-uprobe 和 BPF ring buffer。服务端启动时会自动启动同步程序，因此单实例运行也需要准备 BPF 环境。
+同步程序使用 libbpf 的 `bpf_program__attach_uprobe_multi` 接口，运行环境需要支持 multi-uprobe 和 BPF ring buffer。服务端启动时会自动启动同步程序，因此单实例运行也需要准备 BPF 环境。主从同步的 RDB 全量传输还需要主、从两端都准备 RDMA 设备。
 
 Ubuntu环境可以通过以下命令安装构建依赖和示例客户端。
 
 ```bash
 sudo apt update
-sudo apt install build-essential clang cmake liburing-dev libbpf-dev libelf-dev zlib1g-dev redis-tools
+sudo apt install build-essential clang cmake liburing-dev libbpf-dev libelf-dev \
+  libibverbs-dev librdmacm-dev rdma-core ibverbs-providers ibverbs-utils redis-tools
 ```
 
 ### 编译
@@ -60,17 +61,11 @@ bin/debug/
 
 `kvstore_server` 和 `kvstore_sync` 需要放在同一目录。若使用 `Release` 构建，输出目录为 `bin/release/`。
 
-编译完成后，为同步辅助程序授予加载 BPF 程序和挂载 uprobe 所需的权限：
-
-```bash
-sudo setcap cap_bpf,cap_perfmon,cap_sys_ptrace=ep kvstore_sync
-```
-
-以上路径对应本机的 Debug 构建；若仓库位于其他目录，或构建的是 Release 版本，请相应替换可执行文件路径。每次重新编译 `kvstore_sync` 后都需要重新执行 `setcap`。
+编译完成后，按下一节挂载 bpffs 并运行权限配置脚本。重新编译 `kvstore_sync` 后需要再次运行该脚本。
 
 ### 准备运行环境
 
-以下示例使用 `sudo` 启动服务端及其同步子进程，以便加载 BPF 程序、挂载 uprobe 和访问 BPF map。
+以下示例以普通用户启动服务端及其同步子进程。
 
 先检查 bpffs 是否已挂载：
 
@@ -84,21 +79,28 @@ findmnt -t bpf /sys/fs/bpf
 sudo mount -t bpf bpf /sys/fs/bpf
 ```
 
-创建程序固定 BPF map 所需的目录（服务端使用 `/sys/fs/bpf/kvstore/sync_app_...` 路径）：
+挂载后，在项目根目录以将要运行服务的普通用户执行：
 
 ```bash
-sudo mkdir -p /sys/fs/bpf/kvstore
+./setup_bpf_permissions.sh
 ```
 
-如果不使用 root，而是以普通用户 `user` 启动服务端，还需要让该用户能进入 bpffs 并在目录中创建 BPF map：
+脚本检查 `bin/debug/kvstore_sync` 和 `bin/release/kvstore_sync`，为存在的版本设置 `cap_bpf,cap_perfmon,cap_sys_ptrace`；两个版本都存在时会同时设置。它还会创建 `/sys/fs/bpf/kvstore`，将 `/sys/fs/bpf` 设为 `711`，并将 `kvstore` 目录交给当前用户。所需的提权操作由脚本调用 `sudo` 完成。
+
+### 准备 RDMA 设备（主从同步）
+
+RDB 全量同步需要主、从两台机器都有可用的 RDMA 设备。没有 RDMA 网卡时，可在两端各自创建一个绑定到现有以太网接口的 Soft-iWARP（`siw`）软件 RDMA 设备。以接口名为 `ens17` 的机器为例：
 
 ```bash
-sudo chmod 711 /sys/fs/bpf
-sudo mkdir -p /sys/fs/bpf/kvstore
-sudo chown user:user /sys/fs/bpf/kvstore
+ip addr
+sudo modprobe siw
+sudo rdma link add siw0 type siw netdev ens17
+ibv_devinfo
 ```
 
-使用其他账户时，请把 `user:user` 替换为实际的用户名和用户组。完成后，按下一节创建配置，并在启动命令中去掉 `sudo`。
+将 `ens17` 换成该机器实际用于主从通信、已配置 IP 的网卡名；两端的网卡名可以不同。`siw0` 已存在时无需重复添加。若 `modprobe siw` 失败，需确认当前内核提供 `siw` 模块。软件 RDMA 通过普通网卡和 CPU 实现 RDMA 接口，适合功能验证，性能不代表 RDMA 硬件卸载。
+
+主库的 RDMA 监听端口在每次全量同步时由系统动态分配；跨主机部署时，从库除了能访问主库的 KV 端口，还必须能访问该临时端口。
 
 ### 创建配置并启动
 
@@ -112,11 +114,13 @@ portCount = 1
 netMode = 0
 structure = 0
 aof = 0
+consoleOutput = 0
+allocatorMode = 0
 kvdb = autordb
 EOF
 
 cd run/single
-sudo ../../bin/debug/kvstore_server server.conf
+../../bin/debug/kvstore_server server.conf
 ```
 
 该配置使用红黑树存储，在 `8000` 端口提供服务，并在启动时查找当前运行目录下最新的快照文件。首次运行时没有快照，会从空数据库开始。
@@ -124,10 +128,17 @@ sudo ../../bin/debug/kvstore_server server.conf
 快照和 AOF 文件写入进程的当前工作目录。多个实例应使用不同的运行目录和监听端口。
 
 主服务和同步辅助程序的诊断日志默认分别写入
-`/tmp/kvstore-logs/kvstore_server_<端口>_<PID>.log` 和
-`/tmp/kvstore-logs/kvstore_sync_<端口>_<PID>.log`。可在启动前设置
-`KVSTORE_LOG_DIR` 指定日志目录。日志只记录同步阶段、连接和异常摘要，
-不逐条记录业务 SET/DEL；文件打开失败时退回标准错误输出。
+`/tmp/kvstore-logs/kvstore_server_<端口>_<YYYY-MM-DD_HH-MM-SS>.log` 和
+`/tmp/kvstore-logs/kvstore_sync_<端口>_<YYYY-MM-DD_HH-MM-SS>.log`。可在启动前设置
+`KVSTORE_LOG_DIR` 指定日志目录。默认记录同步阶段、连接和异常摘要，
+不逐条记录业务 SET/DEL。
+
+`consoleOutput` 只控制 LOG 的终端输出：默认 `0` 不显示运行日志，`1` 将
+DEBUG、INFO、WARN、ERROR、FATAL 全部同时输出到终端 stderr。
+两种配置下日志文件均记录 INFO 及以上级别，libbpf 的诊断信息也经过同一日志入口。
+
+数据加载、同步进程和监听端口初始化成功后显示 `Welcome`，关闭时显示 `Goodbye`。初始化失败时不会显示 `Welcome`。
+`Goodbye` 在正常退出及收到 `SIGINT`/`SIGTERM` 时输出。
 
 ### 执行基本命令
 
@@ -183,14 +194,26 @@ redis-cli -h 127.0.0.1 -p 8000 SHUTDOWN
 服务端接收一个配置文件路径参数，文件使用 `key = value` 格式，不需要 INI 分节。
 
 
-| 配置项      | 默认值 | 含义                                                                      |
-| ----------- | ------ | ------------------------------------------------------------------------- |
-| `startPort` | `8000` | 起始监听端口                                                              |
-| `portCount` | `10`   | 连续监听的端口数量；快速开始中设为`1`                                     |
-| `netMode`   | `0`    | 网络模式配置字段；当前实际入口由编译期`NETWORK_SELECT` 决定，使用 Reactor |
-| `structure` | `0`    | 存储引擎：`0` 红黑树、`1` 哈希表、`2` 跳表                                |
-| `aof`       | `0`    | AOF 开关：`0` 关闭、`1` 开启                                              |
-| `kvdb`      | 未设置 | 启动时加载的数据文件，未设置时不加载                                      |
+| 配置项          | 默认值 | 含义                                                                            |
+| --------------- | ------ | ------------------------------------------------------------------------------- |
+| `startPort`     | `8000` | 起始监听端口                                                                    |
+| `portCount`     | `10`   | 连续监听的端口数量；快速开始中设为`1`                                           |
+| `netMode`       | `0`    | 网络模式配置字段；当前实际入口由编译期`NETWORK_SELECT` 决定，使用 Reactor       |
+| `structure`     | `0`    | 存储引擎：`0` 红黑树、`1` 哈希表、`2` 跳表                                      |
+| `aof`           | `0`    | AOF 开关：`0` 关闭、`1` 开启                                                    |
+| `consoleOutput` | `0`    | LOG 终端显示：`1` 显示全部级别、`0` 不显示；两者均记录 INFO 及以上到文件        |
+| `allocatorMode` | `0`    | `0` 使用 malloc/free（可由 `LD_PRELOAD` 接入 jemalloc）；`1` 使用项目内部内存池 |
+| `kvdb`          | 未设置 | 启动时加载的数据文件，未设置时不加载                                            |
+
+内部内存池仅接管项目通过 `kvs_malloc/kvs_free` 发起的分配；直接调用 `malloc/free` 的代码仍走启动环境中的分配器。内部池处理不超过 8192 字节的分配，更大的分配回退到 `malloc/free`。内部池按尺寸档位分别加锁，支持跨线程分配和释放；销毁内存池前仍须停止所有使用它的线程。如需 jemalloc，配置 `allocatorMode = 0`，并在启动前设置 `LD_PRELOAD`，例如：
+
+```bash
+LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so ../../bin/debug/kvstore_server server.conf
+```
+
+请按目标机器实际安装路径调整库名；若未安装或路径错误，动态链接器可能忽略预加载。`allocatorMode` 不会修改或清除 `LD_PRELOAD`。同步辅助程序会继承该环境变量，但如果给 `kvstore_sync` 设置了文件能力，动态链接器可能忽略它。
+
+启动参数会显示 `mallocBackend:jemalloc` 或 `mallocBackend:system malloc`，表示当前进程的 `malloc/free` 入口实际使用的分配器。`allocatorMode = 1` 时，`kvs_malloc/kvs_free` 的小块仍由内部内存池管理。
 
 `kvdb` 支持以下取值：
 
@@ -202,22 +225,22 @@ redis-cli -h 127.0.0.1 -p 8000 SHUTDOWN
 
 ### 主从同步示例
 
-分别在独立运行目录启动两个实例，使用相同的存储引擎配置，将监听端口设为 `8000` 和 `8500`，并把 `portCount` 都设为 `1`。
+分别在两台已准备 RDMA 设备的机器上启动实例，使用相同的存储引擎配置，将主库和从库的监听端口设为 `8000` 和 `8500`，并把 `portCount` 都设为 `1`。下面以主库 `192.168.1.10`、从库 `192.168.1.11` 为例；请替换为两台机器用于 RDMA 通信的实际 IP。
 
 两个实例启动后，在另一个终端将 `8500` 实例连接到主机：
 
 ```bash
-redis-cli -h 127.0.0.1 -p 8500 REPLICAOF 127.0.0.1 8000
-redis-cli -h 127.0.0.1 -p 8000 SET sync-demo hello
-redis-cli -h 127.0.0.1 -p 8500 GET sync-demo
+redis-cli -h 192.168.1.11 -p 8500 REPLICAOF 192.168.1.10 8000
+redis-cli -h 192.168.1.10 -p 8000 SET sync-demo hello
+redis-cli -h 192.168.1.11 -p 8500 GET sync-demo
 ```
 
-主从同步由全量快照、切换期间缓存的写操作和后续实时操作三个阶段组成。从机读取需要等待同步完成。
+主从同步由三个阶段组成：主库生成 RDB 快照并经 RDMA 传给从库；快照传输期间的缓存写操作通过原有连接补齐；建立主从关系后由 eBPF 辅助实时同步。从机读取需要等待同步完成。
 
 解除主从关系：
 
 ```bash
-redis-cli -h 127.0.0.1 -p 8500 REPLICAOF NO ONE
+redis-cli -h 192.168.1.11 -p 8500 REPLICAOF NO ONE
 ```
 
 ## 项目结构与架构
@@ -236,6 +259,7 @@ KVStore/
 │       ├── kvHash.c        # 哈希表存储引擎
 │       ├── kvSkiplist.c    # 跳表存储引擎
 │       ├── serialize.c     # 快照序列化与反序列化
+│       ├── rdma.c          # RDB 全量同步的 RDMA 连接与数据传输
 │       ├── aof.c           # AOF 日志队列和异步写入
 │       └── memPool.c       # 内存池
 ├── sync_app/
@@ -262,7 +286,7 @@ KVStore/
   → 客户端
 ```
 
-主从同步期间，服务端负责快照和切换期间的操作缓存；同步辅助进程通过 eBPF 获取修改事件，并参与后续数据同步。两个进程通过 Unix Domain Socket 和 BPF map 交换数据或状态。
+主从同步期间，服务端通过 `librdmacm` 和 `libibverbs` 建立 RDMA 连接并传输 RDB 快照，随后通过原有连接发送切换期间缓存的操作；同步辅助进程通过 eBPF 获取修改事件，并参与后续实时同步。服务端与同步辅助进程通过 Unix Domain Socket 和 BPF map 交换数据或状态。
 
 ## 测试
 
@@ -272,7 +296,7 @@ KVStore/
 ./bin/debug/test_tool test.ini
 ```
 
-运行前需要启动对应的服务端实例，并根据实际地址修改测试配置。仓库中的 `test.ini` 当前使用 `mode = 1`，即内存压力测试。
+运行前需要启动对应的服务端实例，并根据实际地址修改测试配置。仓库中的 `test.ini` 当前使用 `mode = 3`，即主从同步测试。
 
 
 | `[common]` 中的 `mode` | 测试内容                                         | 对应配置节 |
@@ -293,11 +317,12 @@ ip = 127.0.0.1
 port = 8000
 startCount = 1000000
 requestCount = 500000
+batchSize = 10
 ```
 
-启动 `8000` 端口的服务端后运行测试工具。工具输出数据填充、混合操作和清理阶段的执行情况，以及内存压力测试报告。
+测试工具先生成 1000 个长度随机的 Value 和所需 key，再依次预填充 `startCount` 条数据、执行 `requestCount` 条混合请求，最后删除本次写入且尚未删除的 key。混合请求每五条按 `3 SET + 1 GET + 1 DEL` 组织。`batchSize` 控制每次最多连续发送的命令数，范围为 1～1024，未配置时默认 10。报告分别显示预填充、混合请求和清理阶段的命令数、耗时与 QPS，并统计已完成 SET 的平均 Value 大小。
 
-### 快照持久化测试
+### 持久化测试
 
 将 `mode` 设为 `2`，并配置：
 
@@ -305,40 +330,43 @@ requestCount = 500000
 [store]
 ip = 127.0.0.1
 port = 8000
-rdb = 1
 count = 100000
 ```
 
-1. 使用 `aof = 0`、`kvdb = autordb` 启动独立测试实例。
-2. 运行测试工具；工具写入数据后会发送 `SHUTDOWN`。
-3. 等待服务端退出，在原运行目录使用原配置重新启动服务端。
-4. 回到测试工具终端按回车，继续读取验证，并检查报告中的验证条数和结果。
+1. 在独立测试实例的服务端配置中选择持久化及重启加载方式。测试工具不切换 RDB/AOF 模式。
+2. 运行测试工具；工具写入 `count` 条数据后发送 `SHUTDOWN`。
+3. 服务端退出后，在原运行目录重启，使其加载刚保存的数据。
+4. 回到测试工具终端按回车，逐项核验重启后的 Value 是否与写入时相同。
 
-`rdb = 0` 会选择工具中的 AOF 测试分支，其日志记录行为见前面的 AOF 说明。
+写入和读取每批最多发送 10 条命令。报告分别显示写入和核验阶段的命令数、耗时、QPS，以及首条数据不一致的 key 与实际回复。
 
 ### 主从同步测试
 
-将 `mode` 设为 `3`。仓库默认配置使用一台主机和三台从机：
+将 `mode` 设为 `3`。下面以两台已准备 RDMA 设备的机器为例，主、从机 IP 请按实际网络修改：
 
 ```ini
 [sync]
-masterIp = 127.0.0.1
+masterIp = 192.168.1.10
 masterPort = 8000
-slaves = 127.0.0.1:8500,127.0.0.1:9000,127.0.0.1:9500
-fullCount = 100000
+slaves = 192.168.1.11:8500
+fullCount = 50000
 incrCount = 30000
-steadyCount = 100000
+steadyCount = 30000
 ```
 
-先在独立运行目录启动 `8000`、`8500`、`9000`、`9500` 四个实例，配置相同的存储引擎，并将 `portCount` 设为 `1`。测试工具会自动触发从机执行 `REPLICAOF`，无需提前建立主从关系。
+先在独立运行目录启动配置中对应的主、从实例，配置相同的存储引擎，并将 `portCount` 设为 `1`。测试工具会自动触发从机执行 `REPLICAOF`，无需提前建立主从关系。
 
-也可以将 `slaves` 改为一个地址，只测试一台从机。`fullCount` 控制全量数据规模，`incrCount` 是切换期间循环写入使用的普通 key 池大小，实际写入次数取决于切换阶段持续时间；`steadyCount` 控制主从关系建立后的业务操作数。
+也可以在 `slaves` 中配置多个 `IP:端口`，测试多台从机。`fullCount` 控制全量数据规模，`incrCount` 是切换期间循环写入使用的普通 key 池大小，实际写入次数取决于切换阶段持续时间；`steadyCount` 控制主从关系建立后的业务操作数。
+
+仓库中的 `test.ini` 可能包含当前开发环境的地址，运行前请将 `masterIp` 和 `slaves` 改为用于 RDMA 通信的实际 IP。使用绑定到物理网卡的软件 RDMA 设备时，不要将对端地址写成 `127.0.0.1`。
 
 测试结束后检查每台从机的阶段验证结果、环境恢复报告和“最终结果”。工具会尝试清空测试数据，并把从机恢复为独立主机。
 
 ### 性能测试
 
 性能测试由五台虚拟机完成。服务端和测试工具均通过 `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so` 加载 jemalloc，并在服务端进程映射中确认生效。测试使用独立实例与运行目录；内存测试在 server1 上依次运行三种存储结构，持久化测试在 server4 上运行，主从测试由 server1 作主库、server2～4 作从库、server5 运行测试工具。
+
+以下主从测试数据记录于 RDB 改用 RDMA 传输之前，尚未覆盖当前的 RDMA 全量同步路径；引入 RDMA 后需要重新测量，不能用这些数据评估 RDMA 性能。
 
 
 | 环境项目       | 本轮记录                                                                                       |

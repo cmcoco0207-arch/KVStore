@@ -4,7 +4,6 @@ project(kvstore_sync C)
 find_package(Threads REQUIRED)
 find_library(BPF_LIB bpf REQUIRED)
 find_library(ELF_LIB elf REQUIRED)
-find_library(Z_LIB z REQUIRED)
 
 set(INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
@@ -27,7 +26,7 @@ target_compile_options(kvstore_sync PRIVATE
 target_include_directories(kvstore_sync PRIVATE ${INCLUDE_DIRS}
     ${CMAKE_SOURCE_DIR}/common)
 
-target_link_libraries(kvstore_sync PRIVATE Threads::Threads ${BPF_LIB} ${ELF_LIB} ${Z_LIB})
+target_link_libraries(kvstore_sync PRIVATE Threads::Threads ${BPF_LIB} ${ELF_LIB})
 
 # 编译后自动给二进制文件添加 BPF 权限（需要 sudo 构建，或构建后手动执行）
 # $<TARGET_FILE:kvstore_sync> 指向 RUNTIME_OUTPUT_DIRECTORY 决定的最终文件（bin/debug/kvstore_sync）

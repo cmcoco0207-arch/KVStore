@@ -4,12 +4,9 @@
 #include "protocol.h"
 #include "resp.h"
 #include <arpa/inet.h>
-#include <ctype.h>
-#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <linux/bpf.h>
-#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -37,6 +34,7 @@
 #include "../include/kvRbTree.h"
 #include "../include/kvSkiplist.h"
 #include "../include/kvstore.h"
+#include "../include/rdma.h"
 #include "../include/serialize.h"
 #include "../include/syncCommand.h"
 
@@ -192,7 +190,7 @@ static void clearFullSyncSlot(int index, const char *reason) {
   SlaveDev empty = {};
   if (slaveMapUpdate(index, &empty) != 0)
     LOG_ERROR("Clear full sync map slot %d failed: %s",
-            index, strerror(errno));
+              index, strerror(errno));
   copyBufferDestroy(&dev->copyBuffer);
   memset(dev, 0, sizeof(*dev));
 }
@@ -207,55 +205,6 @@ static void onConnectionClosed(int fd) {
     else
       dev->syncFd = 0;
   }
-}
-
-// 建立带超时的非阻塞连接
-static int connectToWithTimeout(const char *ip, short port, int timeoutMs) {
-  int fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0)
-    return -1;
-
-  int flags = fcntl(fd, F_GETFL, 0);
-  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-    close(fd);
-    return -1;
-  }
-
-  struct sockaddr_in serverAddr = {};
-  serverAddr.sin_family = AF_INET;
-  serverAddr.sin_addr.s_addr = inet_addr(ip);
-  serverAddr.sin_port = htons(port);
-
-  if (connect(fd, (struct sockaddr *)&serverAddr, sizeof(serverAddr)) == 0)
-    return fd;
-
-  if (errno != EINPROGRESS) {
-    close(fd);
-    return -1;
-  }
-
-  struct pollfd pollFd = {
-      .fd = fd,
-      .events = POLLOUT,
-  };
-  int pollRet;
-  do {
-    pollRet = poll(&pollFd, 1, timeoutMs);
-  } while (pollRet < 0 && errno == EINTR);
-
-  if (pollRet <= 0) {
-    close(fd);
-    return -1;
-  }
-
-  int socketError = 0;
-  socklen_t errorLen = sizeof(socketError);
-  if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &errorLen) != 0
-      || socketError != 0) {
-    close(fd);
-    return -1;
-  }
-  return fd;
 }
 
 // 通知主机，本机脱离从机状态。
@@ -443,44 +392,6 @@ static void clearEngine() {
     skipListDestory(&g_skipList);
     skipListCreate(&g_skipList);
   }
-}
-
-// Gemini
-static int checkFilename(const char *filename, int *type) {
-  if (!filename)
-    return 0;
-  *type = 0;
-
-  const char *dot1 = strchr(filename, '.');
-  if (!dot1)
-    return 0;
-
-  const char *dot2 = strchr(dot1 + 1, '.');
-  if (!dot2)
-    return 0;
-
-  const char *dot3 = strchr(dot2 + 1, '.');
-  if (dot3)
-    return 0;
-
-  int third_len = strlen(dot2 + 1);
-  if (third_len != 2 || strncmp(dot2 + 1, "kv", 2) != 0) {
-    return 0;
-  }
-  int second_len = dot2 - (dot1 + 1);
-  if (second_len == 3) {
-    if (strncmp(dot1 + 1, "aof", 3) == 0) {
-      if (type)
-        *type = 1;
-      return 1;
-    } else if (strncmp(dot1 + 1, "rdb", 3) == 0) {
-      if (type)
-        *type = 2;
-      return 1;
-    }
-  }
-
-  return 0;
 }
 
 static int doCMD(ProtocolCMD *cmd, CharP *reply);
@@ -691,6 +602,35 @@ __attribute__((noinline, used)) static int kvModOpr(int opr, CharP *key,
   return res;
 }
 
+// 接收主机端RDB就绪通知，附带端口号用于RDMA连接；不走resp解析，结构看主机部分
+static int receiveRDBReady(int fd, int handle, uint16_t *port) {
+  char line[96] = {};
+  if (recvCRLFLine(fd, line, sizeof(line), 10000) < 0) {
+    LOG_ERROR("Failed to receive RDB READY handle=%d", handle);
+    return -1;
+  }
+  if (line[0] == '-') {
+    LOG_ERROR("RDB request rejected handle=%d: %s", handle, line);
+    return -1;
+  }
+
+  char prefix[48] = {};
+  size_t len = snprintf(prefix, sizeof(prefix), "+RDBRDMAREADY %d ", handle);
+  if (strncmp(line, prefix, len) == 0) {
+    const char *digits = line + len;
+    size_t count = strspn(digits, "0123456789");
+    if (count >= 1 && count <= 5 && digits[count] == '\0') {
+      unsigned long value = strtoul(digits, NULL, 10);
+      if (value > 0 && value <= 0xFFFF) {
+        *port = (uint16_t)value;
+        return 0;
+      }
+    }
+  }
+  LOG_ERROR("Invalid RDB READY handle=%d", handle);
+  return -1;
+}
+
 static int syncRDBFromMaster(int masterFd) {
   Resp requestRDB = {};
   requestRDB.type = eArr;
@@ -721,50 +661,68 @@ static int syncRDBFromMaster(int masterFd) {
   }
   kvs_free(pChar.buffer);
 
-  /*接收RDB数据*/
-  // 先接收RDB文件大小，准备接收缓冲区
-  size_t recvSize = sizeof(size_t);
-  if (recvAll(masterFd, (char *)&recvSize, sizeof(size_t), 30000) != sizeof(size_t)) {
-    LOG_ERROR("RDB header receive failed handle=%d fd=%d", g_slaveHandle,
-              masterFd);
-    close(masterFd);
-    return -2;
+  RDMAConnManger rdmaConn = {};
+  int result = -2;
+  char *recvBuffer = NULL;
+  char *mapData = NULL;
+  size_t rdbSize = 0;
+  uint16_t port = 0;
+  struct sockaddr_in remoteAddr = {};
+
+  // 等待主机RDB数据就绪，并回传RDMA端口
+  if (receiveRDBReady(masterFd, g_slaveHandle, &port) != 0)
+    goto cleanup;
+  if (getPeerSockaddrIn(masterFd, &remoteAddr) != 0) {
+    LOG_ERROR("Cannot obtain RDB peer address fd=%d", masterFd);
+    goto cleanup;
+  }
+  remoteAddr.sin_port = htons(port);
+  if (initRDMAContext(&rdmaConn) != 0 || connectRDMA(&rdmaConn, remoteAddr, 10000) != 0) {
+    LOG_ERROR("RDB RDMA connection failed handle=%d port=%u", g_slaveHandle, port);
+    goto cleanup;
   }
 
-  if (recvSize == NPOS) {
-    LOG_ERROR("RDB rejected handle=%d fd=%d", g_slaveHandle, masterFd);
-    close(masterFd);
-    return -2;
-  } else if (recvSize == 0) {
-    LOG_INFO("RDB empty handle=%d fd=%d", g_slaveHandle, masterFd);
-    return 0;
+  size_t received = recvRDMAData(&rdmaConn, &recvBuffer, 30000);
+  if (received != sizeof(rdbSize) || !recvBuffer) {
+    LOG_ERROR("Invalid RDB header handle=%d bytes=%zu", g_slaveHandle, received);
+    goto cleanup;
+  }
+  memcpy(&rdbSize, recvBuffer, sizeof(rdbSize));
+  free(recvBuffer);
+  recvBuffer = NULL;
+  if (rdbSize == NPOS) {
+    LOG_ERROR("RDB rejected handle=%d", g_slaveHandle);
+    goto cleanup;
+  }
+  if (rdbSize == 0) {
+    result = 0;
+    goto cleanup;
   }
 
-  // 接收RDB文件内容
-  char *mapData = mmap(NULL, recvSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  mapData = mmap(NULL, rdbSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (mapData == MAP_FAILED) {
-    LOG_ERROR("RDB allocation failed handle=%d bytes=%zu errno=%d",
-              g_slaveHandle, recvSize, errno);
-    close(masterFd);
-    return -2;
+    LOG_ERROR("RDB allocation failed handle=%d bytes=%zu errno=%d", g_slaveHandle, rdbSize, errno);
+    goto cleanup;
   }
-  if ((size_t)recvAll(masterFd, mapData, recvSize, 30000) != recvSize) {
-    LOG_ERROR("RDB body receive failed handle=%d bytes=%zu fd=%d",
-              g_slaveHandle, recvSize, masterFd);
-    munmap(mapData, recvSize);
-    close(masterFd);
-    return -2;
+  for (size_t offset = 0; offset < rdbSize; offset += received) {
+    received = recvRDMAData(&rdmaConn, &recvBuffer, 500);
+    if (received == NPOS || received == 0 || !recvBuffer || received > rdbSize - offset) {
+      LOG_ERROR("Invalid RDB chunk handle=%d offset=%zu bytes=%zu remaining=%zu",
+                g_slaveHandle, offset, received, rdbSize - offset);
+      goto cleanup;
+    }
+    memcpy(mapData + offset, recvBuffer, received);
+    free(recvBuffer);
+    recvBuffer = NULL;
   }
 
   // 载入RBD数据
   SerializeBufferInfor bufferInfor = {};
-  int parseResult = serializeArrayIn(mapData, recvSize, &bufferInfor);
+  int parseResult = serializeArrayIn(mapData, rdbSize, &bufferInfor);
   if (parseResult != 0) {
     LOG_ERROR("RDB parse failed handle=%d bytes=%zu error=%d",
-              g_slaveHandle, recvSize, parseResult);
-    munmap(mapData, recvSize);
-    close(masterFd);
-    return -2;
+              g_slaveHandle, rdbSize, parseResult);
+    goto cleanup;
   }
   for (uint i = 0; i < bufferInfor.count; i++) {
     CharP *key = &bufferInfor.keys[i];
@@ -773,11 +731,20 @@ static int syncRDBFromMaster(int masterFd) {
     destroyChar(key);
     destroyChar(value);
   }
-  munmap(mapData, recvSize);
   LOG_INFO("RDB applied handle=%d bytes=%zu keys=%u", g_slaveHandle,
-           recvSize, bufferInfor.count);
+           rdbSize, bufferInfor.count);
   freeBufferInfor(&bufferInfor);
-  return 0;
+  result = 0;
+
+cleanup:
+  free(recvBuffer);
+  if (mapData != MAP_FAILED)
+    munmap(mapData, rdbSize);
+  if (destroyRDMAContext(&rdmaConn) != 0)
+    result = -2;
+  if (result != 0)
+    close(masterFd);
+  return result;
 }
 
 static int syncCopyCacheFromMaster(int masterFd) {
@@ -822,7 +789,6 @@ static int syncCopyCacheFromMaster(int masterFd) {
     close(masterFd);
     return -2;
   }
-
 
   LOG_INFO("copy buffer received header handle=%d bytes=%zu fd=%d",
            g_slaveHandle, recvSize, masterFd);
@@ -880,7 +846,6 @@ static int syncCopyCacheFromMaster(int masterFd) {
     pos += res;
     count++;
   }
-
 
   LOG_INFO("copy buffer applied handle=%d commands=%d parsed_bytes=%zu total_bytes=%zu apply_errors=%d",
            g_slaveHandle, count, pos, recvSize, applyErrors);
@@ -976,7 +941,7 @@ static int switchToSlave() {
     }
     if (replyResp.type == eError) {
       LOG_ERROR("Full sync handshake rejected: %.*s",
-              (int)replyResp.data.strData.dataLen, replyResp.data.strData.data);
+                (int)replyResp.data.strData.dataLen, replyResp.data.strData.data);
       freeResp(&replyResp, 0);
       destroyChar(&readP);
       close(masterFd);
@@ -1055,6 +1020,23 @@ static int syncRDBToSlaver(SlaveDev *slaveDev) {
   // while (dbg)
   //   sleep(1);
 
+  RDMAConnManger rdmaConn = {};
+  struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = 0, .sin_addr.s_addr = INADDR_ANY};
+  uint16_t port;
+  if (initRDMAContext(&rdmaConn) != 0 || listenRDMA(&rdmaConn, addr, &port) != 0) {
+    const char error[] = "-ERR RDB RDMA listener failed\r\n";
+    sendAll(sessionFD, error, sizeof(error) - 1);
+    destroyRDMAContext(&rdmaConn);
+    _exit(1);
+  }
+  char ready[64] = {};
+  size_t length = snprintf(ready, sizeof(ready), "+RDBRDMAREADY %d %u\r\n", slaveDev->devId, port);
+  if (sendAll(sessionFD, ready, length) != length || acceptRDMA(&rdmaConn, 1500) != 0) {
+    LOG_ERROR("RDB RDMA handshake failed handle=%d port=%u", slaveDev->devId, port);
+    destroyRDMAContext(&rdmaConn);
+    _exit(1);
+  }
+
   // 子进程进行RDB并返回结果
   char fileName[] = ".sync-rdb-XXXXXX";
   int tempFd = mkstemp(fileName);
@@ -1064,17 +1046,20 @@ static int syncRDBToSlaver(SlaveDev *slaveDev) {
   }
   close(tempFd);
   int saveResult = execRDBToPath(fileName);
-  if (saveResult == -2) { // 空数据库没有 RDB 内容
+
+  if (saveResult == -2) { // 没有 RDB 内容
     size_t fileSize = 0;
-    int sent = sendAll(sessionFD, (char *)&fileSize, sizeof(fileSize)) == sizeof(fileSize);
+    int ret = sendRDMAData(&rdmaConn, (char *)&fileSize, sizeof(fileSize)) == sizeof(fileSize);
     unlink(fileName);
-    _exit(sent ? 0 : 1);
+    _exit(ret ? 0 : 1);
   }
+
   if (saveResult != 0) {
     LOG_ERROR("Create sync RDB failed: %d", saveResult);
     unlink(fileName);
     _exit(1);
   }
+
   int fileFd = open(fileName, O_RDONLY);
   if (fileFd < 0) {
     LOG_ERROR("Open sync RDB file failed: %s", strerror(errno));
@@ -1102,15 +1087,38 @@ static int syncRDBToSlaver(SlaveDev *slaveDev) {
   LOG_INFO("RDB file size:%zu", fileSize);
 
   // 发送头部描述信息
-  int sent = sendAll(sessionFD, (char *)&fileSize, sizeof(size_t)) == sizeof(size_t)
-             && sendAll(sessionFD, mapData, fileSize) == fileSize;
-  if (!sent)
-    LOG_ERROR("Send sync RDB failed for handle=%d", slaveDev->devId);
+  if (sendRDMAData(&rdmaConn, (char *)&fileSize, sizeof(size_t)) != sizeof(size_t)) {
+    LOG_ERROR("Send sync RDB size failed for handle=%d", slaveDev->devId);
+    destroyRDMAContext(&rdmaConn);
+    munmap(mapData, sb.st_size);
+    close(fileFd);
+    unlink(fileName);
+    _exit(1);
+  }
+
+  size_t totalSent = 0;
+  while (totalSent < fileSize) {
+    size_t sent = sendRDMAData(&rdmaConn, mapData + totalSent, fileSize - totalSent);
+    if (sent == 0 || sent == NPOS) {
+      LOG_ERROR("RDB chunk send failed handle=%d offset=%zu file_size=%zu",
+                slaveDev->devId, totalSent, fileSize);
+      destroyRDMAContext(&rdmaConn);
+      munmap(mapData, sb.st_size);
+      close(fileFd);
+      unlink(fileName);
+      _exit(1);
+    }
+
+    totalSent += sent;
+  }
+
+  LOG_INFO("RDB file sent successfully for handle=%d, total bytes=%zu", slaveDev->devId, totalSent);
+  destroyRDMAContext(&rdmaConn);
 
   munmap(mapData, sb.st_size);
   close(fileFd);
   unlink(fileName);
-  _exit(sent ? 0 : 1);
+  _exit(0);
 }
 
 static int syncCopyBufferToSlaver(SlaveDev *slaveDev) {
@@ -1384,7 +1392,7 @@ static int doCMD(ProtocolCMD *cmd, CharP *reply) {
     }
 
     LOG_INFO("Current mode is %s",
-           _config.grade == eMaster ? "Master" : "Slaver");
+             _config.grade == eMaster ? "Master" : "Slaver");
   } break;
   case eCmdPSync: // 从机请求全量同步
   {
@@ -1434,7 +1442,7 @@ static int doCMD(ProtocolCMD *cmd, CharP *reply) {
     }
     if (activeFullSyncCount() >= MAX_CONCURRENT_FULL_SYNCS) {
       LOG_WARN("Full sync busy: %d requests active (limit %d)",
-              activeFullSyncCount(), MAX_CONCURRENT_FULL_SYNCS);
+               activeFullSyncCount(), MAX_CONCURRENT_FULL_SYNCS);
       ret = -3;
       break;
     }
@@ -1498,7 +1506,7 @@ static int doCMD(ProtocolCMD *cmd, CharP *reply) {
     SlaveDev emptyDev = {};
     if (slaveMapUpdate(index, &emptyDev) != 0) {
       LOG_ERROR("Clear disconnected slave from map failed: %s",
-              strerror(errno));
+                strerror(errno));
       ret = -1;
       break;
     }
@@ -1821,18 +1829,6 @@ static int init_kvengine(void) {
     }
   }
 
-  /*memset(&g_sync, 0, sizeof(SyncTool));
-  if (_config.grade == eMaster)
-  {
-          createMasterSyncTool(&g_sync, _config.mainPort);
-  }
-  else if (_config.grade == eSlaver)
-  {
-          createSlaverSyncTool(&g_sync, _config.mainIP, _config.mainPort);
-  }
-
-  startSyncTool(&g_sync);*/
-
   return 0;
 }
 
@@ -1849,8 +1845,6 @@ static void dest_kvengine(void) {
   if (_config.grade == eMaster) {
     cleaupSyncAppProcess(g_syncAppPid);
   }
-
-  // closeSyncTool(&g_sync);
 }
 
 static int usesJemallocMalloc(void) {
@@ -1864,25 +1858,6 @@ static int usesJemallocMalloc(void) {
          && dladdr(jemallocSymbol, &jemallocInfo) != 0
          && mallocInfo.dli_fbase == jemallocInfo.dli_fbase
          && freeInfo.dli_fbase == jemallocInfo.dli_fbase;
-}
-
-static void printConfig(const char *configFile, int jemallocActive) {
-  printf("configFile:%s\n", configFile);
-  printf("startPort:%d\n", _config.startPort);
-  printf("portCount:%d\n", _config.portCount);
-  printf("netMode:%d\n", _config.netMode);
-  printf("structure:%d\n", _config.structure);
-  printf("aofStatus:%d\n", _config.aofStatus);
-  printf("grade:%d\n", _config.grade);
-  printf("kvdb:%s\n", _config.kvdb);
-  printf("consoleOutput:%d\n", _config.consoleOutput);
-  if (jemallocActive == 1) {
-    printf("mallocBackend:%s\n", "jemalloc");
-  } else if (_config.allocatorMode == 1) {
-    printf("mallocBackend:%s\n", "Internal Memory Pool");
-  } else {
-    printf("mallocBackend:%s\n", "system malloc");
-  }
 }
 
 static void printWelcome(void) {
@@ -1908,155 +1883,6 @@ static void stopSignalHandler(int signalValue) {
   kill(getpid(), signalValue);
 }
 
-static int is_all_digits(const char *s, size_t len) {
-  if (len == 0)
-    return 0;
-  for (size_t i = 0; i < len; i++) {
-    if (!isdigit(s[i]))
-      return 0;
-  }
-  return 1;
-}
-
-static int find_max_file(const char *suffix, char *out_name, size_t out_size) {
-  DIR *dir = opendir(".");
-  if (!dir) {
-    snprintf(g_configWarning, sizeof(g_configWarning),
-             "Search data source failed: %s", strerror(errno));
-    return -1;
-  }
-
-  struct dirent *entry;
-  size_t suffix_len = strlen(suffix);
-
-  long long max_val = -1;
-  char max_name[256] = {0};
-
-  while ((entry = readdir(dir)) != NULL) {
-    const char *name = entry->d_name;
-
-    size_t len = strlen(name);
-    if (len <= suffix_len)
-      continue;
-
-    if (strcmp(name + len - suffix_len, suffix) != 0)
-      continue;
-
-    size_t num_len = len - suffix_len;
-
-    if (!is_all_digits(name, num_len))
-      continue;
-
-    long long val = 0;
-    for (size_t i = 0; i < num_len; i++) {
-      val = val * 10 + (name[i] - '0');
-    }
-
-    if (val > max_val) {
-      max_val = val;
-      strncpy(max_name, name, sizeof(max_name) - 1);
-    }
-  }
-
-  closedir(dir);
-
-  if (max_val == -1)
-    return -1;
-
-  strncpy(out_name, max_name, out_size - 1);
-  out_name[out_size - 1] = '\0';
-  return 0;
-}
-
-// 0无数据源  1 RDB	2 AOF
-static int getKVDB(char *file) {
-  char *aof = ".aof.kv";
-  char *rdb = ".rdb.kv";
-  if (find_max_file(aof, file, 32) != 0) {
-    if (find_max_file(rdb, file, 32) == 0)
-      return 1;
-    return 0;
-  } else
-    return 2;
-}
-
-static void initConfig(char *configFile) {
-  static char kvdb[32] = {};
-
-  _config.startPort = 8000;
-  _config.portCount = 10;
-  _config.netMode = eRector;
-  _config.structure = eRbtree;
-  _config.aofStatus = eCLOSEAOF;
-  _config.grade = eMaster;
-  _config.kvdb = kvdb;
-  _config.consoleOutput = 0;
-  _config.allocatorMode = 0;
-
-  _config.importSource = 0;
-
-  FILE *fileP = fopen(configFile, "r");
-  if (fileP != NULL) {
-    char buffer[100];
-    while (fgets(buffer, 100, fileP) != NULL) {
-      char *key = strtok(buffer, " = ");
-      char *value = strtok(NULL, " = ");
-      if (key == NULL || value == NULL) {
-        continue;
-      }
-      value[strcspn(value, "\r\n")] = '\0';
-      char *endP = NULL;
-      int val = strtol(value, &endP, 10);
-
-      if (strcmp(key, "startPort") == 0) {
-        _config.startPort = val;
-      } else if (strcmp(key, "portCount") == 0) {
-        _config.portCount = val;
-      } else if (strcmp(key, "netMode") == 0) {
-        _config.netMode = val;
-      } else if (strcmp(key, "structure") == 0) {
-        _config.structure = val;
-      } else if (strcmp(key, "kvdb") == 0) {
-        memset(_config.kvdb, 0, sizeof(kvdb));
-        if (strcmp(value, "auto") == 0)
-          _config.importSource = getKVDB(_config.kvdb);
-        else if (strcmp(value, "autordb") == 0) {
-          char *rdb = ".rdb.kv";
-          _config.importSource = 1;
-          if (find_max_file(rdb, _config.kvdb, 32) != 0)
-            _config.importSource = 0;
-        } else {
-          memset(_config.kvdb, 0, 32);
-          memcpy(_config.kvdb, value, strlen(value));
-          checkFilename(_config.kvdb, &_config.importSource);
-        }
-      } else if (strcmp(key, "aof") == 0) {
-        _config.aofStatus = val;
-      } else if (strcmp(key, "consoleOutput") == 0) {
-        if (strcmp(value, "0") == 0 || strcmp(value, "1") == 0)
-          _config.consoleOutput = val;
-        else
-          snprintf(g_configWarning, sizeof(g_configWarning),
-                   "Invalid consoleOutput value: %s (use 0 or 1)", value);
-      } else if (strcmp(key, "allocatorMode") == 0) {
-        if (strcmp(value, "0") == 0 || strcmp(value, "1") == 0)
-          _config.allocatorMode = val;
-        else {
-          g_allocatorConfigError = 1;
-          snprintf(g_configWarning, sizeof(g_configWarning),
-                   "Invalid allocatorMode value: %.80s (use 0 or 1)", value);
-        }
-      }
-    }
-    fclose(fileP);
-  } else {
-    snprintf(g_configWarning, sizeof(g_configWarning),
-             "Open configuration file failed: %s", strerror(errno));
-  }
-
-  memset(g_slaveDevs, 0, sizeof(g_slaveDevs));
-}
-
 int main(int argc, char *argv[]) {
   if (argc != 2)
     return -1;
@@ -2067,7 +1893,8 @@ int main(int argc, char *argv[]) {
 
   memset(&_config, 0, sizeof(Configuration));
   strcpy(_config.appPath, argv[0]);
-  initConfig(argv[1]);
+  g_allocatorConfigError = initConfig(&_config, argv[1], g_configWarning, sizeof(g_configWarning)) != 0;
+  memset(g_slaveDevs, 0, sizeof(g_slaveDevs));
 
   if (g_allocatorConfigError) {
     fprintf(stderr, "%s\n", g_configWarning);
@@ -2075,7 +1902,7 @@ int main(int argc, char *argv[]) {
   }
 
   int jemallocActive = usesJemallocMalloc();
-  printConfig(argv[1], jemallocActive);
+  printConfiguration(argv[1], &_config, jemallocActive);
 
   int port = _config.startPort;
   if (kvsLogInit("kvstore_server", (unsigned)port, _config.consoleOutput) != 0) {
