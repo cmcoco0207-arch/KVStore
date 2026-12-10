@@ -329,6 +329,53 @@ static int tryGetRDMAEvent(RDMAConnManger *manger, enum rdma_cm_event_type event
   return 0;
 }
 
+int checkRDMAAvailable() {
+  int count = 0;
+  struct ibv_context **devices = rdma_get_devices(&count);
+  if (devices == NULL) {
+    printErrnoError("Cannot enumerate RDMA devices");
+    return -1;
+  }
+
+  int activePort = 0;
+  for (int i = 0; i < count && !activePort; ++i) {
+    struct ibv_context *ctx = devices[i];
+    struct ibv_device *device = ctx->device;
+    if (device->transport_type != IBV_TRANSPORT_IB && device->transport_type != IBV_TRANSPORT_IWARP)
+      continue;
+    const char *name = ibv_get_device_name(device);
+    struct ibv_device_attr attr;
+    int rc = ibv_query_device(ctx, &attr);
+    if (rc != 0) {
+      LOG_WARN("Cannot query RDMA device %s: error=%d", name, rc);
+      continue;
+    }
+    for (int port = 1; port <= attr.phys_port_cnt; ++port) {
+      struct ibv_port_attr state;
+      rc = ibv_query_port(ctx, port, &state);
+      if (rc != 0) {
+        LOG_WARN("Cannot query RDMA port %s/%d: error=%d", name, port, rc);
+      } else if (state.state == IBV_PORT_ACTIVE) {
+        activePort = port;
+        LOG_INFO("Active RDMA port %s/%d", name, port);
+        break;
+      }
+    }
+  }
+  rdma_free_devices(devices);
+  if (!activePort) {
+    LOG_ERROR("No usable RDMA port: devices=%d; check rdma link show and device permissions", count);
+    return -1;
+  }
+  struct rdma_event_channel *channel = rdma_create_event_channel();
+  if (channel == NULL) {
+    printErrnoError("Cannot open RDMA CM event channel");
+    return -1;
+  }
+  rdma_destroy_event_channel(channel);
+  return 0;
+}
+
 int initRDMAContext(RDMAConnManger *manger) {
 
   if (manger == NULL) {

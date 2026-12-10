@@ -31,6 +31,9 @@ typedef struct RDMAConnManger {
 
 } RDMAConnManger;
 
+// 检查RDMA是否可用
+int checkRDMAAvailable();
+
 // 初始化RDMA
 int initRDMAContext(RDMAConnManger *manger);
 

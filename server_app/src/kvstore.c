@@ -705,7 +705,7 @@ static int syncRDBFromMaster(int masterFd) {
     goto cleanup;
   }
   for (size_t offset = 0; offset < rdbSize; offset += received) {
-    received = recvRDMAData(&rdmaConn, &recvBuffer, 500);
+    received = recvRDMAData(&rdmaConn, &recvBuffer, 1000);//第一次recv时可能主机还没有进行send需要多等待
     if (received == NPOS || received == 0 || !recvBuffer || received > rdbSize - offset) {
       LOG_ERROR("Invalid RDB chunk handle=%d offset=%zu bytes=%zu remaining=%zu",
                 g_slaveHandle, offset, received, rdbSize - offset);
@@ -1113,6 +1113,7 @@ static int syncRDBToSlaver(SlaveDev *slaveDev) {
   }
 
   LOG_INFO("RDB file sent successfully for handle=%d, total bytes=%zu", slaveDev->devId, totalSent);
+  usleep(200 * 1000); // 给出对端接收时间
   destroyRDMAContext(&rdmaConn);
 
   munmap(mapData, sb.st_size);
@@ -1911,6 +1912,9 @@ int main(int argc, char *argv[]) {
   }
   if (g_configWarning[0] != '\0')
     LOG_WARN("%s", g_configWarning);
+
+  if (checkRDMAAvailable() != 0)
+    return -1;
 
   struct sigaction stopAction = {};
   stopAction.sa_handler = stopSignalHandler;
