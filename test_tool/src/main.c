@@ -3,6 +3,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -102,6 +103,39 @@ static int iniGetInt(const char* path, const char* section, const char* key, int
 	if (iniGetStr(path, section, key, buf, sizeof(buf)))
 		return atoi(buf);
 	return def;
+}
+
+// Value 大小使用严格的正整数字节数，拒绝负数、单位后缀和溢出。
+static int iniGetSize(const char* path, const char* key, size_t def, size_t* out)
+{
+	char buffer[64] = {};
+	*out = def;
+	if (!iniGetStr(path, "common", key, buffer, sizeof(buffer)))
+		return 1;
+	if (!isdigit((unsigned char)buffer[0]))
+		return 0;
+	char* end = NULL;
+	errno = 0;
+	uintmax_t value = strtoumax(buffer, &end, 10);
+	if (errno == ERANGE || *end != '\0' || value == 0 || value > SIZE_MAX)
+		return 0;
+	*out = (size_t)value;
+	return 1;
+}
+
+// 每次运行仅创建一份公共池，选中的测试借用，退出后由入口统一释放。
+static int prepareTestPool(TestDataPool* pool, size_t keyCount,
+                          size_t valueMinSize, size_t valueMaxSize)
+{
+	puts("[准备测试数据]");
+	fflush(stdout);
+	if (testDataPoolInit(pool, keyCount, valueMinSize, valueMaxSize) != 0)
+	{
+		testDataPoolFree(pool);
+		fprintf(stderr, "数据预处理失败：无法创建公共 Key/Value 池\n");
+		return -1;
+	}
+	return 0;
 }
 
 static struct sockaddr_in makeAddr(const char* ip, short port)
@@ -262,6 +296,19 @@ int main(int argc, char** argv)
 	const char* ini = argv[1];
 
 	int mode = iniGetInt(ini, "common", "mode", -1);
+	size_t valueMinSize = TEST_DEFAULT_VALUE_MIN_SIZE;
+	size_t valueMaxSize = TEST_DEFAULT_VALUE_MAX_SIZE;
+	if ((mode >= 1 && mode <= 3) &&
+		(!iniGetSize(ini, "valueMinSize", TEST_DEFAULT_VALUE_MIN_SIZE, &valueMinSize) ||
+		 !iniGetSize(ini, "valueMaxSize", TEST_DEFAULT_VALUE_MAX_SIZE, &valueMaxSize) ||
+		 valueMinSize > valueMaxSize || valueMaxSize > SIZE_MAX / TEST_VALUE_POOL_SIZE))
+	{
+		fprintf(stderr, "invalid [common] valueMinSize/valueMaxSize: use positive integer bytes, "
+			"valueMinSize <= valueMaxSize, valueMaxSize <= %zu\n",
+			SIZE_MAX / TEST_VALUE_POOL_SIZE);
+		return -1;
+	}
+
 
 	if (mode == 1) // 内存压力测试
 	{
@@ -278,7 +325,20 @@ int main(int argc, char** argv)
 		}
 
 		struct sockaddr_in addr = makeAddr(ip, port);
-		return memoryTest(&addr, startCount, requestCount, (unsigned)batchSize);
+		size_t mixedSetCount = requestCount / 5 * 3;
+		size_t remainder = requestCount % 5;
+		mixedSetCount += remainder < 3 ? remainder : 3;
+		if (mixedSetCount > SIZE_MAX - startCount)
+		{
+			fprintf(stderr, "memory key count overflow\n");
+			return -1;
+		}
+		TestDataPool pool = {};
+		if (prepareTestPool(&pool, startCount + mixedSetCount, valueMinSize, valueMaxSize) != 0)
+			return -1;
+		int result = memoryTest(&addr, startCount, requestCount, (unsigned)batchSize, &pool);
+		testDataPoolFree(&pool);
+		return result;
 	}
 	else if (mode == 2) // 持久化测试
 	{
@@ -293,7 +353,12 @@ int main(int argc, char** argv)
 		}
 
 		struct sockaddr_in addr = makeAddr(ip, port);
-		return storeTest(&addr, (size_t)count);
+		TestDataPool pool = {};
+		if (prepareTestPool(&pool, (size_t)count, valueMinSize, valueMaxSize) != 0)
+			return -1;
+		int result = storeTest(&addr, (size_t)count, &pool);
+		testDataPoolFree(&pool);
+		return result;
 	}
 	else if (mode == 3) // 主从同步测试
 	{
@@ -370,9 +435,26 @@ int main(int argc, char** argv)
 			return -1;
 		}
 
-		syncTest(&maddr, saddrs, slaveCount, fullCount, incrCount,
-		         steadyCount);
+		if (incrCount == 0 || steadyCount == 0 || incrCount > SIZE_MAX - fullCount ||
+			steadyCount > SIZE_MAX - fullCount - incrCount ||
+			fullCount + incrCount + steadyCount > SIZE_MAX - 2)
+		{
+			fprintf(stderr, "invalid sync counts or key count overflow\n");
+			free(saddrs);
+			return -1;
+		}
+		TestDataPool pool = {};
+		if (prepareTestPool(&pool, fullCount + incrCount + steadyCount + 2,
+		                    valueMinSize, valueMaxSize) != 0)
+		{
+			free(saddrs);
+			return -1;
+		}
+		int result = syncTest(&maddr, saddrs, slaveCount, fullCount, incrCount,
+		                      steadyCount, &pool);
+		testDataPoolFree(&pool);
 		free(saddrs);
+		return result;
 	}
 	else
 	{

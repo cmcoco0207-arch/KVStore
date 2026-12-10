@@ -2,6 +2,8 @@
 
 #include <assert.h>
 #include <poll.h>
+#include <limits.h>
+#include <netinet/tcp.h>
 #include <time.h>
 
 /* -------- 命令字符串（仅 cmdToRespMsg 内部使用） -------- */
@@ -123,13 +125,18 @@ static uint64_t nextPoolRandom(uint64_t *state) {
   return *state;
 }
 
-int testDataPoolInit(TestDataPool *pool, size_t keyCount) {
+int testDataPoolInit(TestDataPool *pool, size_t keyCount,
+                     size_t valueMinSize, size_t valueMaxSize) {
   *pool = (TestDataPool){};
-  if (keyCount > SIZE_MAX / sizeof(TestKey))
+  if (valueMinSize == 0 || valueMinSize > valueMaxSize ||
+      valueMaxSize > SIZE_MAX / TEST_VALUE_POOL_SIZE ||
+      keyCount > SIZE_MAX / sizeof(TestKey))
     return -1;
   pool->keyCount = keyCount;
+  pool->valueMinSize = valueMinSize;
+  pool->valueMaxSize = valueMaxSize;
   pool->keys = malloc((keyCount ? keyCount : 1) * sizeof(TestKey));
-  pool->valueData = malloc(TEST_VALUE_POOL_SIZE * KeyRangeMax);
+  pool->valueData = malloc(TEST_VALUE_POOL_SIZE * valueMaxSize);
   if (pool->keys == NULL || pool->valueData == NULL)
     return -1;
   for (size_t i = 0; i < keyCount; i++) {
@@ -139,17 +146,12 @@ int testDataPoolInit(TestDataPool *pool, size_t keyCount) {
       return -1;
     key->len = (size_t)length;
   }
-  struct timespec seedTime = {};
-  clock_gettime(CLOCK_REALTIME, &seedTime);
-  uint64_t state = UINT64_C(0x9e3779b97f4a7c15) ^
-                   ((uint64_t)seedTime.tv_sec << 32) ^
-                   (uint64_t)seedTime.tv_nsec ^ (uint64_t)getpid();
-  if (state == 0)
-    state = UINT64_C(0x9e3779b97f4a7c15);
+  // 固定种子保证不同运行、不同批量大小使用完全一致的数据。
+  uint64_t state = UINT64_C(0x9e3779b97f4a7c15);
   for (size_t i = 0; i < TEST_VALUE_POOL_SIZE; i++) {
     CharP *value = &pool->values[i];
-    value->data = pool->valueData + i * KeyRangeMax;
-    value->len = 1 + nextPoolRandom(&state) % KeyRangeMax;
+    value->data = pool->valueData + i * valueMaxSize;
+    value->len = valueMinSize + nextPoolRandom(&state) % (valueMaxSize - valueMinSize + 1);
     for (size_t j = 0; j < value->len; j++)
       value->data[j] = (char)nextPoolRandom(&state);
   }
@@ -1111,4 +1113,307 @@ int testRunBatch(int fd, CMD *cmds, int size, const char *phase,
                                     report, &buffers);
   testBatchBuffersFree(&buffers);
   return result;
+}
+
+int testPreparedPhaseInit(TestPreparedPhase *phase, size_t count) {
+  *phase = (TestPreparedPhase){};
+  if (count > SIZE_MAX / sizeof(*phase->commands))
+    return -1;
+  phase->commands = calloc(count ? count : 1, sizeof(*phase->commands));
+  if (phase->commands == NULL)
+    return -1;
+  phase->count = count;
+  return 0;
+}
+
+int testPreparedCommandInit(TestPreparedPhase *phase, size_t index,
+                             TestDataPool *pool, CMDType type, size_t keyIndex) {
+  if (index >= phase->count || keyIndex >= pool->keyCount ||
+      (type != SetType && type != GetType && type != DelType))
+    return -1;
+  TestPreparedCommand *prepared = &phase->commands[index];
+  TestKey *key = &pool->keys[keyIndex];
+  CMD *cmd = &prepared->command;
+  *cmd = (CMD){.type = type, .key = {key->text, key->len}};
+  if (type != DelType)
+    cmd->value = pool->values[keyIndex % TEST_VALUE_POOL_SIZE];
+  const char *name = type == SetType ? "SET" : type == GetType ? "GET" : "DEL";
+  int length = snprintf(prepared->header, sizeof(prepared->header),
+                         "*%d\r\n$3\r\n%s\r\n$%zu\r\n%.*s\r\n",
+                         type == SetType ? 3 : 2, name, key->len,
+                         (int)key->len, key->text);
+  if (length < 0 || (size_t)length >= sizeof(prepared->header))
+    return -1;
+  if (type == SetType) {
+    int extra = snprintf(prepared->header + length,
+                          sizeof(prepared->header) - (size_t)length,
+                          "$%zu\r\n", cmd->value.len);
+    if (extra < 0 || (size_t)extra >= sizeof(prepared->header) - (size_t)length)
+      return -1;
+    length += extra;
+    prepared->parts[1] = (struct iovec){cmd->value.data, cmd->value.len};
+    prepared->parts[2] = (struct iovec){"\r\n", 2};
+  }
+  prepared->parts[0] = (struct iovec){prepared->header, (size_t)length};
+  return 0;
+}
+
+void testPreparedPhaseFree(TestPreparedPhase *phase) {
+  free(phase->commands);
+  *phase = (TestPreparedPhase){};
+}
+
+int testPreparedIOInit(TestPreparedIO *io, unsigned batchSize, size_t valueMaxSize) {
+  *io = (TestPreparedIO){};
+  if (batchSize == 0 || batchSize > 1024 || valueMaxSize == 0 ||
+      valueMaxSize > SIZE_MAX - 256 ||
+      (size_t)batchSize > SIZE_MAX / (valueMaxSize + 256))
+    return -1;
+  io->batchSize = batchSize;
+  io->valueMaxSize = valueMaxSize;
+  long limit = sysconf(_SC_IOV_MAX);
+  io->maxVectors = limit > 0 ? (size_t)limit : 16;
+  io->receiveCapacity = (size_t)batchSize * (valueMaxSize + 256);
+  io->vectors = calloc((size_t)batchSize * 3, sizeof(*io->vectors));
+  io->receiveData = malloc(io->receiveCapacity);
+  if (io->vectors == NULL || io->receiveData == NULL)
+    return -1;
+  memset(io->receiveData, 0, io->receiveCapacity);
+  return 0;
+}
+
+void testPreparedIOFree(TestPreparedIO *io) {
+  free(io->vectors);
+  free(io->receiveData);
+  *io = (TestPreparedIO){};
+}
+
+// 只解析本测试需要的标量回复，字符串直接引用接收缓冲区，无堆分配。
+// 1=完整，0=半包，-1=协议错误。错误回复同样保留，供详细诊断使用。
+static int preparedReply(char *data, size_t length, size_t valueMaxSize,
+                           Resp *reply, size_t *used) {
+  if (length == 0)
+    return 0;
+  char type = data[0];
+  if (type != '+' && type != '-' && type != ':' && type != '$')
+    return -1;
+  size_t end = 1;
+  while (end + 1 < length && !(data[end] == '\r' && data[end + 1] == '\n'))
+    end++;
+  if (end + 1 >= length)
+    return length > 256 ? -1 : 0;
+  *used = end + 2;
+  *reply = (Resp){.type = (RespDataType)type};
+  if (type == '+') {
+    reply->data.strData = (StringData){end - 1, data + 1};
+    return 1;
+  }
+  if (type == '-') {
+    size_t split = 1;
+    while (split < end && data[split] != ' ')
+      split++;
+    reply->data.errData.errType = (BulkStringData){split - 1, data + 1};
+    size_t start = split < end ? split + 1 : end;
+    reply->data.errData.errInfor = (BulkStringData){end - start, data + start};
+    return 1;
+  }
+  size_t pos = 1;
+  int negative = pos < end && data[pos] == '-';
+  if (negative)
+    pos++;
+  if (pos == end)
+    return -1;
+  size_t number = 0;
+  for (; pos < end; pos++) {
+    unsigned digit = (unsigned char)data[pos] - '0';
+    if (digit > 9 || number > (SIZE_MAX - digit) / 10)
+      return -1;
+    number = number * 10 + digit;
+  }
+  if (type == ':') {
+    if (number > (size_t)INT_MAX + (unsigned)negative)
+      return -1;
+    reply->data.intData.value = negative
+        ? (number == (size_t)INT_MAX + 1 ? INT_MIN : -(int)number) : (int)number;
+    return 1;
+  }
+  if (negative) {
+    if (number != 1)
+      return -1;
+    reply->data.binStrData = (BulkStringData){(size_t)-1, NULL};
+    return 1;
+  }
+  if (number > valueMaxSize)
+    return -1;
+  if (length - *used < number + 2)
+    return 0;
+  if (data[*used + number] != '\r' || data[*used + number + 1] != '\n')
+    return -1;
+  reply->data.binStrData = (BulkStringData){number, data + *used};
+  *used += number + 2;
+  return 1;
+}
+
+static int preparedExchange(int fd, TestPreparedCommand *commands, size_t count,
+                             TestPreparedIO *io, RequestDiagnostic *diagnostic) {
+  *diagnostic = (RequestDiagnostic){.commandIndex = -1};
+  size_t vectorCount = 0;
+  for (size_t i = 0; i < count; i++) {
+    size_t parts = commands[i].command.type == SetType ? 3 : 1;
+    memcpy(io->vectors + vectorCount, commands[i].parts,
+           parts * sizeof(*io->vectors));
+    vectorCount += parts;
+  }
+  size_t sent = 0, received = 0, buffered = 0, consumed = 0;
+  while (sent < vectorCount || received < count) {
+    int progress = 0;
+    if (sent < vectorCount) {
+      size_t available = vectorCount - sent;
+      if (available > io->maxVectors)
+        available = io->maxVectors;
+      struct msghdr message = {.msg_iov = io->vectors + sent,
+                               .msg_iovlen = available};
+      ssize_t n = sendmsg(fd, &message, MSG_NOSIGNAL | MSG_DONTWAIT);
+      if (n > 0) {
+        progress = 1;
+        size_t left = (size_t)n;
+        while (sent < vectorCount && left >= io->vectors[sent].iov_len) {
+          left -= io->vectors[sent].iov_len;
+          sent++;
+        }
+        if (sent < vectorCount && left != 0) {
+          io->vectors[sent].iov_base = (char *)io->vectors[sent].iov_base + left;
+          io->vectors[sent].iov_len -= left;
+        }
+      } else if (n == 0) {
+        errno = ECONNRESET;
+        goto ioError;
+      } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+        goto ioError;
+    }
+    if (received < count) {
+      if (buffered == io->receiveCapacity) {
+        errno = EMSGSIZE;
+        goto ioError;
+      }
+      ssize_t n = recv(fd, io->receiveData + buffered,
+                       io->receiveCapacity - buffered, MSG_DONTWAIT);
+      if (n > 0) {
+        progress = 1;
+        buffered += (size_t)n;
+      } else if (n == 0) {
+        errno = ECONNRESET;
+        goto ioError;
+      } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+        goto ioError;
+      while (received < count && consumed < buffered) {
+        Resp reply = {};
+        size_t used = 0;
+        int result = preparedReply(io->receiveData + consumed,
+                                     buffered - consumed, io->valueMaxSize, &reply, &used);
+        if (result == 0)
+          break;
+        if (result < 0) {
+          errno = EPROTO;
+          goto ioError;
+        }
+        CMD *cmd = &commands[received].command;
+        if (!replyMatches(cmd, &reply)) {
+          diagnostic->failedCount++;
+          if (diagnostic->commandIndex < 0) {
+            diagnostic->commandIndex = (int)received;
+            expectedReply(cmd, diagnostic->expected, sizeof(diagnostic->expected));
+            observedReply(&reply, diagnostic->actual, sizeof(diagnostic->actual));
+          }
+        }
+        received++;
+        consumed += used;
+      }
+      if (received == count && consumed != buffered) {
+        errno = EPROTO;
+        goto ioError;
+      }
+    }
+    if (!progress && (sent < vectorCount || received < count)) {
+#ifdef TCP_QUICKACK
+      // 服务端可能分段产生小回复；等待前确认已收到的字节，避免尾部回复
+      // 与延迟 ACK/Nagle 相互等待。QUICKACK 只影响当前确认，不是永久开关。
+      if (received < count) {
+        int quickAck = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &quickAck, sizeof(quickAck));
+      }
+#endif
+      struct pollfd pfd = {.fd = fd,
+          .events = (sent < vectorCount ? POLLOUT : 0) |
+                    (received < count ? POLLIN : 0)};
+      int ready;
+      do {
+        ready = poll(&pfd, 1, 30000);
+      } while (ready < 0 && errno == EINTR);
+      if (ready <= 0 || (pfd.revents & POLLNVAL)) {
+        if (ready == 0)
+          errno = ETIMEDOUT;
+        else if (pfd.revents & POLLNVAL)
+          errno = EBADF;
+        goto ioError;
+      }
+    }
+  }
+  return diagnostic->failedCount == 0 ? 0 : -1;
+
+ioError:
+  // 网络错误可能发生在已发现数据不符之后，保留不符项的预期和实际。
+  if (diagnostic->commandIndex < 0)
+    snprintf(diagnostic->actual, sizeof(diagnostic->actual),
+             "收发失败（已核验 %zu/%zu 条回复）：%s", received, count, strerror(errno));
+  return -1;
+}
+
+int testPreparedRun(int fd, TestPreparedPhase *phase, TestPreparedIO *io,
+                     const char *name, TestCommandStat *stat,
+                     TestErrorReport *errors, size_t *setCount,
+                     uint64_t *setValueBytes) {
+  int noDelay = 1;
+  if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay)) != 0) {
+    testReportObserved(errors, name, "设置测试连接 TCP_NODELAY 成功", strerror(errno));
+    return -1;
+  }
+  testStatStart(stat);
+  for (size_t offset = 0; offset < phase->count;) {
+    size_t count = phase->count - offset;
+    if (count > io->batchSize)
+      count = io->batchSize;
+    RequestDiagnostic diagnostic;
+    TestPreparedCommand *commands = phase->commands + offset;
+    if (preparedExchange(fd, commands, count, io, &diagnostic) != 0) {
+      testStatFinish(stat);
+      char step[160];
+      if (diagnostic.commandIndex >= 0) {
+        CMD *cmd = &commands[diagnostic.commandIndex].command;
+        snprintf(step, sizeof(step), "%s：第 %zu 批第 %d 条 %s key=%.*s",
+                 name, offset / io->batchSize + 1, diagnostic.commandIndex + 1,
+                 cmd->type == SetType ? "SET" : cmd->type == GetType ? "GET" : "DEL",
+                 (int)cmd->key.len, cmd->key.data);
+      } else {
+        snprintf(step, sizeof(step), "%s：第 %zu 批（%zu 条命令）",
+                 name, offset / io->batchSize + 1, count);
+        snprintf(diagnostic.expected, sizeof(diagnostic.expected),
+                 "请求发送成功并收到完整有效回复");
+      }
+      testReportObserved(errors, step, diagnostic.expected, diagnostic.actual);
+      return -1;
+    }
+    stat->completed += count;
+    if (setCount != NULL && setValueBytes != NULL) {
+      for (size_t i = 0; i < count; i++) {
+        if (commands[i].command.type == SetType) {
+          (*setCount)++;
+          *setValueBytes += commands[i].command.value.len;
+        }
+      }
+    }
+    offset += count;
+  }
+  testStatFinish(stat);
+  return 0;
 }

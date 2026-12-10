@@ -2,52 +2,41 @@
 
 #define STORE_BATCH_SIZE 10
 
-static void makeStoreCommand(TestDataPool *pool, CMD *cmd,
-                             CMDType type, size_t keyIndex) {
-  TestKey *key = &pool->keys[keyIndex];
-  *cmd = (CMD){.type = type};
-  cmd->key = (CharP){.data = key->text, .len = key->len};
-  if (type == SetType || type == GetType)
-    cmd->value = pool->values[keyIndex % TEST_VALUE_POOL_SIZE];
-}
-
-int storeTest(struct sockaddr_in *addr, size_t requestCount) {
+int storeTest(struct sockaddr_in *addr, size_t requestCount,
+              TestDataPool *pool) {
   TestErrorReport errors = {};
-  TestDataPool pool = {};
-  TestBatchBuffers io = {};
+  TestPreparedIO io = {};
+  TestBatchBuffers controlIO = {};
+  TestPreparedPhase writePhase = {}, readPhase = {};
   TestCommandStat writeStat = {}, readStat = {};
   int passed = 0;
-  int fd = creatConnectedFd(addr);
+  int fd = -1;
+  if (pool->keyCount != requestCount ||
+      testPreparedPhaseInit(&writePhase, requestCount) != 0 ||
+      testPreparedPhaseInit(&readPhase, requestCount) != 0 ||
+      testPreparedIOInit(&io, STORE_BATCH_SIZE, pool->valueMaxSize) != 0)
+    goto prepareError;
+  for (size_t i = 0; i < requestCount; i++) {
+    if (testPreparedCommandInit(&writePhase, i, pool, SetType, i) != 0 ||
+        testPreparedCommandInit(&readPhase, i, pool, GetType,
+                                  requestCount - 1 - i) != 0)
+      goto prepareError;
+  }
+  fflush(stdout);
+  fd = creatConnectedFd(addr);
   if (fd == -1) {
-    testReportObserved(&errors, "准备阶段：连接服务端", "TCP 连接成功",
-                       "连接失败");
+    testReportObserved(&errors, "准备阶段：连接服务端", "TCP 连接成功", "连接失败");
     goto report;
   }
-  if (testDataPoolInit(&pool, requestCount) != 0) {
-    testReportObserved(&errors, "准备阶段：预生成 Key/Value 池",
-                       "可分配并初始化测试数据", "内存分配或 key 格式化失败");
+  puts("[开始测试]");
+  fflush(stdout);
+  if (testPreparedRun(fd, &writePhase, &io, "关服前写入：SET", &writeStat,
+                       &errors, NULL, NULL) != 0)
     goto report;
-  }
-
-  testStatStart(&writeStat);
-  for (size_t offset = 0; offset < requestCount; offset += STORE_BATCH_SIZE) {
-    size_t count = requestCount - offset;
-    if (count > STORE_BATCH_SIZE)
-      count = STORE_BATCH_SIZE;
-    CMD cmds[STORE_BATCH_SIZE] = {};
-    for (size_t j = 0; j < count; j++)
-      makeStoreCommand(&pool, &cmds[j], SetType, offset + j);
-    if (testRunBatchBuffered(fd, cmds, (int)count, "关服前写入：SET",
-                             offset / STORE_BATCH_SIZE + 1,
-                             &errors, &io) != 0)
-      goto report;
-    writeStat.completed += count;
-  }
-  testStatFinish(&writeStat);
 
   CMD shutdownCmd = {.type = ShutdownType};
   if (testRunBatchBuffered(fd, &shutdownCmd, 1,
-                           "关闭服务端：SHUTDOWN", 1, &errors, &io) != 0)
+                           "关闭服务端：SHUTDOWN", 1, &errors, &controlIO) != 0)
     goto report;
   close(fd);
   fd = -1;
@@ -66,24 +55,15 @@ int storeTest(struct sockaddr_in *addr, size_t requestCount) {
     goto report;
   }
 
-  testStatStart(&readStat);
-  for (size_t offset = 0; offset < requestCount; offset += STORE_BATCH_SIZE) {
-    size_t count = requestCount - offset;
-    if (count > STORE_BATCH_SIZE)
-      count = STORE_BATCH_SIZE;
-    CMD cmds[STORE_BATCH_SIZE] = {};
-    for (size_t j = 0; j < count; j++)
-      makeStoreCommand(&pool, &cmds[j], GetType,
-                       requestCount - 1 - (offset + j));
-    if (testRunBatchBuffered(fd, cmds, (int)count, "重启后核验：GET",
-                             offset / STORE_BATCH_SIZE + 1,
-                             &errors, &io) != 0)
-      goto report;
-    readStat.completed += count;
-  }
-  testStatFinish(&readStat);
+  if (testPreparedRun(fd, &readPhase, &io, "重启后核验：GET", &readStat,
+                       &errors, NULL, NULL) != 0)
+    goto report;
   passed = 1;
+  goto report;
 
+prepareError:
+  testReportObserved(&errors, "数据预处理", "生成 Key/Value、操作序列和协议头并预分配缓冲区",
+                       "数据量溢出、内存分配或编码失败");
 report:
   if (fd != -1)
     close(fd);
@@ -94,7 +74,9 @@ report:
   printf("最终结果：%s\n", success ? "通过" : "失败");
   if (!success)
     testReportPrint(&errors);
-  testDataPoolFree(&pool);
-  testBatchBuffersFree(&io);
+  testPreparedPhaseFree(&writePhase);
+  testPreparedPhaseFree(&readPhase);
+  testPreparedIOFree(&io);
+  testBatchBuffersFree(&controlIO);
   return success ? 0 : -1;
 }

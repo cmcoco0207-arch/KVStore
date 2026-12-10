@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -17,7 +18,8 @@
 
 /* -------- 常量 -------- */
 #define BufferSize   102400
-#define KeyRangeMax  10240
+#define TEST_DEFAULT_VALUE_MIN_SIZE 1
+#define TEST_DEFAULT_VALUE_MAX_SIZE 10240
 // 基础测试预生成 1000 个随机长度的 Value，后续命令循环复用。
 #define TEST_VALUE_POOL_SIZE 1000
 #define TEST_KEY_SIZE 32
@@ -111,12 +113,47 @@ typedef struct {
 typedef struct {
   TestKey *keys;
   size_t keyCount;
+  size_t valueMinSize;
+  size_t valueMaxSize;
   char *valueData;
   CharP values[TEST_VALUE_POOL_SIZE];
 } TestDataPool;
 
-int testDataPoolInit(TestDataPool *pool, size_t keyCount);
+int testDataPoolInit(TestDataPool *pool, size_t keyCount,
+                     size_t valueMinSize, size_t valueMaxSize);
 void testDataPoolFree(TestDataPool *pool);
+
+// 准备阶段编码协议头，Value 始终引用数据池；执行阶段只复制 iovec 元数据。
+typedef struct {
+  CMD command;
+  char header[96];
+  struct iovec parts[3];
+} TestPreparedCommand;
+
+typedef struct {
+  TestPreparedCommand *commands;
+  size_t count;
+} TestPreparedPhase;
+
+typedef struct {
+  struct iovec *vectors;
+  char *receiveData;
+  size_t receiveCapacity;
+  size_t valueMaxSize;
+  unsigned batchSize;
+  size_t maxVectors;
+} TestPreparedIO;
+
+int testPreparedPhaseInit(TestPreparedPhase *phase, size_t count);
+int testPreparedCommandInit(TestPreparedPhase *phase, size_t index,
+                             TestDataPool *pool, CMDType type, size_t keyIndex);
+void testPreparedPhaseFree(TestPreparedPhase *phase);
+int testPreparedIOInit(TestPreparedIO *io, unsigned batchSize, size_t valueMaxSize);
+void testPreparedIOFree(TestPreparedIO *io);
+int testPreparedRun(int fd, TestPreparedPhase *phase, TestPreparedIO *io,
+                     const char *name, TestCommandStat *stat,
+                     TestErrorReport *errors, size_t *setCount,
+                     uint64_t *setValueBytes);
 
 typedef struct {
   size_t *data;
