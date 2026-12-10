@@ -42,6 +42,7 @@
 #define NPOS ((size_t)-1)
 #define MAX_CONCURRENT_FULL_SYNCS 3
 #define MAX_COPY_BUFFER_BYTES (64U * 1024U * 1024U)
+#define RDB_READY_PREFIX "+RDBRDMAREADY2 "
 
 extern void registerConnectionCloseCB(void (*cb)(int fd));
 
@@ -615,7 +616,7 @@ static int receiveRDBReady(int fd, int handle, uint16_t *port) {
   }
 
   char prefix[48] = {};
-  size_t len = snprintf(prefix, sizeof(prefix), "+RDBRDMAREADY %d ", handle);
+  size_t len = snprintf(prefix, sizeof(prefix), RDB_READY_PREFIX "%d ", handle);
   if (strncmp(line, prefix, len) == 0) {
     const char *digits = line + len;
     size_t count = strspn(digits, "0123456789");
@@ -705,7 +706,12 @@ static int syncRDBFromMaster(int masterFd) {
     goto cleanup;
   }
   for (size_t offset = 0; offset < rdbSize; offset += received) {
-    received = recvRDMAData(&rdmaConn, &recvBuffer, 1000);//第一次recv时可能主机还没有进行send需要多等待
+    // recvRDMAData 已为下一块投递 RECV，现在允许主机发送这个偏移的数据。
+    if (sendRDMAData(&rdmaConn, (const char *)&offset, sizeof(offset)) != sizeof(offset)) {
+      LOG_ERROR("Cannot request RDB chunk handle=%d offset=%zu", g_slaveHandle, offset);
+      goto cleanup;
+    }
+    received = recvRDMAData(&rdmaConn, &recvBuffer, 1000);
     if (received == NPOS || received == 0 || !recvBuffer || received > rdbSize - offset) {
       LOG_ERROR("Invalid RDB chunk handle=%d offset=%zu bytes=%zu remaining=%zu",
                 g_slaveHandle, offset, received, rdbSize - offset);
@@ -1030,7 +1036,7 @@ static int syncRDBToSlaver(SlaveDev *slaveDev) {
     _exit(1);
   }
   char ready[64] = {};
-  size_t length = snprintf(ready, sizeof(ready), "+RDBRDMAREADY %d %u\r\n", slaveDev->devId, port);
+  size_t length = snprintf(ready, sizeof(ready), RDB_READY_PREFIX "%d %u\r\n", slaveDev->devId, port);
   if (sendAll(sessionFD, ready, length) != length || acceptRDMA(&rdmaConn, 1500) != 0) {
     LOG_ERROR("RDB RDMA handshake failed handle=%d port=%u", slaveDev->devId, port);
     destroyRDMAContext(&rdmaConn);
@@ -1098,28 +1104,37 @@ static int syncRDBToSlaver(SlaveDev *slaveDev) {
 
   size_t totalSent = 0;
   while (totalSent < fileSize) {
+    char *request = NULL;
+    size_t requestLen = recvRDMAData(&rdmaConn, &request, 30000);
+    size_t offset = NPOS;
+    if (requestLen == sizeof(offset))
+      memcpy(&offset, request, sizeof(offset));
+    free(request);
+    if (offset != totalSent) {
+      LOG_ERROR("RDB chunk request failed handle=%d expected_offset=%zu offset=%zu bytes=%zu",
+                slaveDev->devId, totalSent, offset, requestLen);
+      break;
+    }
     size_t sent = sendRDMAData(&rdmaConn, mapData + totalSent, fileSize - totalSent);
     if (sent == 0 || sent == NPOS) {
       LOG_ERROR("RDB chunk send failed handle=%d offset=%zu file_size=%zu",
                 slaveDev->devId, totalSent, fileSize);
-      destroyRDMAContext(&rdmaConn);
-      munmap(mapData, sb.st_size);
-      close(fileFd);
-      unlink(fileName);
-      _exit(1);
+      break;
     }
 
     totalSent += sent;
   }
 
-  LOG_INFO("RDB file sent successfully for handle=%d, total bytes=%zu", slaveDev->devId, totalSent);
-  usleep(200 * 1000); // 给出对端接收时间
+  if (totalSent == fileSize) {
+    LOG_INFO("RDB file sent successfully for handle=%d, total bytes=%zu", slaveDev->devId, totalSent);
+    usleep(200 * 1000); // 给出对端接收时间
+  }
   destroyRDMAContext(&rdmaConn);
 
   munmap(mapData, sb.st_size);
   close(fileFd);
   unlink(fileName);
-  _exit(0);
+  _exit(totalSent == fileSize ? 0 : 1);
 }
 
 static int syncCopyBufferToSlaver(SlaveDev *slaveDev) {

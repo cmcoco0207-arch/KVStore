@@ -331,7 +331,7 @@ static int tryGetRDMAEvent(RDMAConnManger *manger, enum rdma_cm_event_type event
 
 int checkRDMAAvailable() {
   int count = 0;
-  struct ibv_context **devices = rdma_get_devices(&count);
+  struct ibv_device **devices = ibv_get_device_list(&count);
   if (devices == NULL) {
     printErrnoError("Cannot enumerate RDMA devices");
     return -1;
@@ -339,30 +339,29 @@ int checkRDMAAvailable() {
 
   int activePort = 0;
   for (int i = 0; i < count && !activePort; ++i) {
-    struct ibv_context *ctx = devices[i];
-    struct ibv_device *device = ctx->device;
+    struct ibv_device *device = devices[i];
     if (device->transport_type != IBV_TRANSPORT_IB && device->transport_type != IBV_TRANSPORT_IWARP)
       continue;
     const char *name = ibv_get_device_name(device);
-    struct ibv_device_attr attr;
-    int rc = ibv_query_device(ctx, &attr);
-    if (rc != 0) {
-      LOG_WARN("Cannot query RDMA device %s: error=%d", name, rc);
+    struct ibv_context *ctx = ibv_open_device(device);
+    if (ctx == NULL) {
+      LOG_WARN("Cannot open RDMA device %s: %s", name, strerror(errno));
       continue;
     }
-    for (int port = 1; port <= attr.phys_port_cnt; ++port) {
-      struct ibv_port_attr state;
-      rc = ibv_query_port(ctx, port, &state);
-      if (rc != 0) {
-        LOG_WARN("Cannot query RDMA port %s/%d: error=%d", name, port, rc);
-      } else if (state.state == IBV_PORT_ACTIVE) {
-        activePort = port;
-        LOG_INFO("Active RDMA port %s/%d", name, port);
-        break;
-      }
+    struct ibv_device_attr attr = {};
+    int rc = ibv_query_device(ctx, &attr);
+    if (rc != 0) {
+      LOG_WARN("Cannot query RDMA device %s: %s", name, strerror(errno));
+      ibv_close_device(ctx);
+      continue;
+    }
+    if (ibv_close_device(ctx) != 0) {
+      LOG_ERROR("Cannot close RDMA device %s after startup check", name);
+      ibv_free_device_list(devices);
+      return -1;
     }
   }
-  rdma_free_devices(devices);
+  ibv_free_device_list(devices);
   if (!activePort) {
     LOG_ERROR("No usable RDMA port: devices=%d; check rdma link show and device permissions", count);
     return -1;
