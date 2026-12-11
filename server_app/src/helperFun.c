@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -258,6 +259,9 @@ int findMaxFile(const char *directory, const char *suffix, char *outName,
       value = value * 10 + digit;
     }
     if (!overflow && value > maxValue) {
+      struct stat st;
+      if (fstatat(dirfd(dir), name, &st, 0) != 0 || !S_ISREG(st.st_mode))
+        continue;
       maxValue = value;
       strncpy(maxName, name, sizeof(maxName) - 1);
     }
@@ -289,11 +293,11 @@ static int checkDataFilename(const char *filename, int *type) {
 
   size_t typeLength = (size_t)(dot2 - dot1 - 1);
   if (typeLength == 3 && strncmp(dot1 + 1, "aof", typeLength) == 0) {
-    *type = 1;
+    *type = 2;
     return 1;
   }
   if (typeLength == 3 && strncmp(dot1 + 1, "rdb", typeLength) == 0) {
-    *type = 2;
+    *type = 1;
     return 1;
   }
   return 0;
@@ -310,13 +314,22 @@ static int findConfigDataFile(const char *suffix, char *outName,
   return result;
 }
 
-static int getConfigDataSource(char *file, size_t fileSize, char *warning,
+static int getConfigDataSource(const char *mode, char *file, size_t fileSize, char *warning,
                                size_t warningSize) {
-  if (findConfigDataFile(".aof.kv", file, fileSize, warning, warningSize) == 0)
+  if (strcmp(mode, "autoaof") == 0)
+    return findConfigDataFile(".aof.kv", file, fileSize, warning, warningSize) == 0 ? 2 : 0;
+
+  int hasRdb = findConfigDataFile(".rdb.kv", file, fileSize, warning, warningSize) == 0;
+  if (strcmp(mode, "autordb") == 0)
+    return hasRdb ? 1 : 0;
+
+  char aof[NAME_MAX + 1];
+  if (findConfigDataFile(".aof.kv", aof, sizeof(aof), warning, warningSize) == 0 &&
+      (!hasRdb || strtoll(aof, NULL, 10) >= strtoll(file, NULL, 10))) {
+    snprintf(file, fileSize, "%s", aof);
     return 2;
-  if (findConfigDataFile(".rdb.kv", file, fileSize, warning, warningSize) == 0)
-    return 1;
-  return 0;
+  }
+  return hasRdb ? 1 : 0;
 }
 
 static int loadConfigurationFile(Configuration *config, const char *configFile,
@@ -343,14 +356,19 @@ static int loadConfigurationFile(Configuration *config, const char *configFile,
   }
 
   int allocatorConfigError = 0;
-  char buffer[100];
+  char buffer[NAME_MAX + 64];
   while (fgets(buffer, sizeof(buffer), file) != NULL) {
-    char *key = strtok(buffer, " = ");
-    char *value = strtok(NULL, " = ");
-    if (key == NULL || value == NULL)
+    char *key = strtok(buffer, " =\t\r\n");
+    char *value = strtok(NULL, " =\t\r\n");
+    if (key == NULL)
       continue;
-
-    value[strcspn(value, "\r\n")] = '\0';
+    if (value == NULL) {
+      if (strcmp(key, "kvdb") == 0) {
+        kvdbStorage[0] = '\0';
+        config->importSource = 0;
+      }
+      continue;
+    }
     int val = (int)strtol(value, NULL, 10);
     if (strcmp(key, "startPort") == 0) {
       config->startPort = val;
@@ -362,16 +380,11 @@ static int loadConfigurationFile(Configuration *config, const char *configFile,
       config->structure = val;
     } else if (strcmp(key, "kvdb") == 0) {
       memset(kvdbStorage, 0, kvdbStorageSize);
-      if (strcmp(value, "auto") == 0) {
+      if (strcmp(value, "auto") == 0 || strcmp(value, "autordb") == 0 ||
+          strcmp(value, "autoaof") == 0) {
         config->importSource =
-            getConfigDataSource(kvdbStorage, kvdbStorageSize, warning,
+            getConfigDataSource(value, kvdbStorage, kvdbStorageSize, warning,
                                 warningSize);
-      } else if (strcmp(value, "autordb") == 0) {
-        config->importSource =
-            findConfigDataFile(".rdb.kv", kvdbStorage, kvdbStorageSize,
-                               warning, warningSize) == 0
-                ? 1
-                : 0;
       } else {
         snprintf(kvdbStorage, kvdbStorageSize, "%s", value);
         checkDataFilename(kvdbStorage, &config->importSource);
@@ -403,7 +416,7 @@ static int loadConfigurationFile(Configuration *config, const char *configFile,
 
 int initConfig(Configuration *config, const char *configFile, char *warning,
                size_t warningSize) {
-  static char kvdbStorage[32] = {};
+  static char kvdbStorage[NAME_MAX + 1] = {};
   if (config == NULL || configFile == NULL) {
     errno = EINVAL;
     if (warning != NULL && warningSize > 0)
