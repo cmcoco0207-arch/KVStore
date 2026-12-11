@@ -126,17 +126,17 @@ static uint64_t nextPoolRandom(uint64_t *state) {
 }
 
 int testDataPoolInit(TestDataPool *pool, size_t keyCount,
-                     size_t valueMinSize, size_t valueMaxSize) {
+                     size_t valueMinSize, size_t valueMaxSize, uint64_t seed) {
   *pool = (TestDataPool){};
   if (valueMinSize == 0 || valueMinSize > valueMaxSize ||
-      valueMaxSize > SIZE_MAX / TEST_VALUE_POOL_SIZE ||
+      valueMaxSize > SIZE_MAX / TEST_VALUE_POOL_SIZE - TEST_VALUE_FRAME_OVERHEAD ||
       keyCount > SIZE_MAX / sizeof(TestKey))
     return -1;
   pool->keyCount = keyCount;
   pool->valueMinSize = valueMinSize;
   pool->valueMaxSize = valueMaxSize;
   pool->keys = malloc((keyCount ? keyCount : 1) * sizeof(TestKey));
-  pool->valueData = malloc(TEST_VALUE_POOL_SIZE * valueMaxSize);
+  pool->valueData = malloc(TEST_VALUE_POOL_SIZE * (valueMaxSize + TEST_VALUE_FRAME_OVERHEAD));
   if (pool->keys == NULL || pool->valueData == NULL)
     return -1;
   for (size_t i = 0; i < keyCount; i++) {
@@ -146,12 +146,25 @@ int testDataPoolInit(TestDataPool *pool, size_t keyCount,
       return -1;
     key->len = (size_t)length;
   }
-  // 固定种子保证不同运行、不同批量大小使用完全一致的数据。
-  uint64_t state = UINT64_C(0x9e3779b97f4a7c15);
+  uint64_t state = seed;
+  if (state == 0) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_REALTIME, &now) != 0) {
+      perror("读取 Value 池种子时间戳失败");
+      return -1;
+    }
+    state = (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+    if (state == 0)
+      state = 1; // xorshift 的状态必须非零。
+  }
   for (size_t i = 0; i < TEST_VALUE_POOL_SIZE; i++) {
     CharP *value = &pool->values[i];
-    value->data = pool->valueData + i * valueMaxSize;
+    char *frame = pool->valueData + i * (valueMaxSize + TEST_VALUE_FRAME_OVERHEAD);
     value->len = valueMinSize + nextPoolRandom(&state) % (valueMaxSize - valueMinSize + 1);
+    int header = snprintf(frame, TEST_VALUE_FRAME_OVERHEAD - 2, "$%zu\r\n", value->len);
+    value->data = frame + header;
+    memcpy(value->data + value->len, "\r\n", 2);
+    pool->valueFrames[i] = (struct iovec){frame, (size_t)header + value->len + 2};
     for (size_t j = 0; j < value->len; j++)
       value->data[j] = (char)nextPoolRandom(&state);
   }
@@ -193,6 +206,11 @@ int sendTo(int fd, CharP *msg) {
   return (int)pos;
 }
 
+int testConfigureSocket(int fd) {
+  int noDelay = 1;
+  return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay));
+}
+
 int creatConnectedFd(struct sockaddr_in *addr) {
   int fd = socket(AF_INET, SOCK_STREAM, 0);
   if (fd == -1) {
@@ -207,7 +225,7 @@ int creatConnectedFd(struct sockaddr_in *addr) {
   }
 
   int flags = fcntl(fd, F_GETFL, 0);
-  if (flags == -1) {
+  if (flags == -1 || testConfigureSocket(fd) != 0) {
     close(fd);
     return -1;
   }
@@ -705,15 +723,17 @@ static void expectedReply(const CMD *cmd, char *out, size_t size) {
     snprintf(out, size, "简单字符串 \"OK\"");
     break;
   case GetType:
-    if (cmd->compareValueHash)
+    if (cmd->expectMissing)
+      snprintf(out, size, "key 不存在（Null Bulk String 或 \"-1\"）");
+    else if (cmd->compareValueHash)
       snprintf(out, size, "Bulk String %zu 字节，FNV64=%016llx",
                cmd->expectedValueLen,
                (unsigned long long)cmd->expectedValueHash);
     else if (cmd->value.data == NULL)
       snprintf(out, size, "非空 Bulk String（key 存在）");
     else
-      snprintf(out, size, "与写入值一致的 Bulk String（%zu 字节）",
-               cmd->value.len);
+      snprintf(out, size, "Bulk String %zu 字节，FNV64=%016llx", cmd->value.len,
+               (unsigned long long)testValueHash(cmd->value.data, cmd->value.len));
     break;
   case DelType:
     snprintf(out, size, "整数 1（key 已删除）");
@@ -788,12 +808,15 @@ static int replyMatches(const CMD *cmd, const Resp *resp) {
     return resp->type == eString && resp->data.strData.dataLen == 2
            && memcmp(resp->data.strData.data, "OK", 2) == 0;
   case GetType:
-    if (resp->type != eBulkString
-        || resp->data.binStrData.dataLen == (size_t)-1
-        || (resp->data.binStrData.dataLen == 2
-            && resp->data.binStrData.data != NULL
-            && memcmp(resp->data.binStrData.data, "-1", 2) == 0))
+    if (resp->type != eBulkString)
       return 0;
+    if (resp->data.binStrData.dataLen == (size_t)-1)
+      return cmd->expectMissing;
+    if (cmd->expectMissing || (!cmd->value.data && !cmd->compareValueHash)) {
+      bool sentinel = resp->data.binStrData.dataLen == 2 &&
+                      memcmp(resp->data.binStrData.data, "-1", 2) == 0;
+      return cmd->expectMissing ? sentinel : !sentinel;
+    }
     if (cmd->compareValueHash)
       return cmd->expectedValueLen == resp->data.binStrData.dataLen
              && testValueHash(resp->data.binStrData.data,
@@ -1126,6 +1149,13 @@ int testPreparedPhaseInit(TestPreparedPhase *phase, size_t count) {
   return 0;
 }
 
+void testPreparedBindValue(TestPreparedCommand *command, const TestDataPool *pool,
+                           size_t valueIndex) {
+  command->command.value = pool->values[valueIndex];
+  if (command->command.type == SetType)
+    command->parts[1] = pool->valueFrames[valueIndex];
+}
+
 int testPreparedCommandInit(TestPreparedPhase *phase, size_t index,
                              TestDataPool *pool, CMDType type, size_t keyIndex) {
   if (index >= phase->count || keyIndex >= pool->keyCount ||
@@ -1136,7 +1166,7 @@ int testPreparedCommandInit(TestPreparedPhase *phase, size_t index,
   CMD *cmd = &prepared->command;
   *cmd = (CMD){.type = type, .key = {key->text, key->len}};
   if (type != DelType)
-    cmd->value = pool->values[keyIndex % TEST_VALUE_POOL_SIZE];
+    testPreparedBindValue(prepared, pool, keyIndex % TEST_VALUE_POOL_SIZE);
   const char *name = type == SetType ? "SET" : type == GetType ? "GET" : "DEL";
   int length = snprintf(prepared->header, sizeof(prepared->header),
                          "*%d\r\n$3\r\n%s\r\n$%zu\r\n%.*s\r\n",
@@ -1144,17 +1174,22 @@ int testPreparedCommandInit(TestPreparedPhase *phase, size_t index,
                          (int)key->len, key->text);
   if (length < 0 || (size_t)length >= sizeof(prepared->header))
     return -1;
-  if (type == SetType) {
-    int extra = snprintf(prepared->header + length,
-                          sizeof(prepared->header) - (size_t)length,
-                          "$%zu\r\n", cmd->value.len);
-    if (extra < 0 || (size_t)extra >= sizeof(prepared->header) - (size_t)length)
-      return -1;
-    length += extra;
-    prepared->parts[1] = (struct iovec){cmd->value.data, cmd->value.len};
-    prepared->parts[2] = (struct iovec){"\r\n", 2};
-  }
   prepared->parts[0] = (struct iovec){prepared->header, (size_t)length};
+  return 0;
+}
+
+int testPreparedRangeInit(TestPreparedPhase *phase, TestDataPool *pool, CMDType type,
+                          size_t firstKey, size_t count, bool reverse) {
+  if (firstKey > pool->keyCount || count > pool->keyCount - firstKey ||
+      testPreparedPhaseInit(phase, count) != 0)
+    return -1;
+  for (size_t i = 0; i < count; i++) {
+    size_t key = firstKey + (reverse ? count - 1 - i : i);
+    if (testPreparedCommandInit(phase, i, pool, type, key) != 0) {
+      testPreparedPhaseFree(phase);
+      return -1;
+    }
+  }
   return 0;
 }
 
@@ -1169,12 +1204,13 @@ int testPreparedIOInit(TestPreparedIO *io, unsigned batchSize, size_t valueMaxSi
       valueMaxSize > SIZE_MAX - 256 ||
       (size_t)batchSize > SIZE_MAX / (valueMaxSize + 256))
     return -1;
+  io->timeoutMs = 30000;
   io->batchSize = batchSize;
   io->valueMaxSize = valueMaxSize;
   long limit = sysconf(_SC_IOV_MAX);
   io->maxVectors = limit > 0 ? (size_t)limit : 16;
   io->receiveCapacity = (size_t)batchSize * (valueMaxSize + 256);
-  io->vectors = calloc((size_t)batchSize * 3, sizeof(*io->vectors));
+  io->vectors = calloc((size_t)batchSize * 2, sizeof(*io->vectors));
   io->receiveData = malloc(io->receiveCapacity);
   if (io->vectors == NULL || io->receiveData == NULL)
     return -1;
@@ -1254,18 +1290,61 @@ static int preparedReply(char *data, size_t length, size_t valueMaxSize,
   return 1;
 }
 
+// 逐条校验收到的完整回复。GET 核验可继续收集差异，传输错误必须停用连接。
+static void reportMismatch(TestErrorReport *errors, const char *name, size_t batch,
+                           size_t index, const CMD *cmd, const Resp *reply) {
+  char step[192], expected[128], actual[192];
+  snprintf(step, sizeof(step), "%s：第 %zu 批第 %zu 条 %s key=%.*s",
+           name, batch, index + 1,
+           cmd->type == SetType ? "SET" : cmd->type == GetType ? "GET" : "DEL",
+           (int)cmd->key.len, cmd->key.data);
+  expectedReply(cmd, expected, sizeof(expected));
+  observedReply(reply, actual, sizeof(actual));
+  testReportObserved(errors, step, expected, actual);
+}
+
+static int waitPrepared(int fd, short events, const TestPreparedIO *io) {
+  struct pollfd pfd = {.fd = fd, .events = events};
+  struct timespec start, now;
+  clock_gettime(CLOCK_MONOTONIC, &start);
+  int remaining = io->timeoutMs;
+  while (remaining > 0) {
+    if (io->cancelled && io->cancelled()) {
+      errno = ECANCELED;
+      return -1;
+    }
+    int slice = io->cancelled && remaining > 100 ? 100 : remaining;
+    int ready = poll(&pfd, 1, slice);
+    if (ready > 0)
+      return 0; // recv/sendmsg 读取实际错误或剩余数据。
+    if (ready < 0 && errno != EINTR)
+      return -1;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long elapsed = (now.tv_sec - start.tv_sec) * 1000 +
+                   (now.tv_nsec - start.tv_nsec) / 1000000;
+    remaining = io->timeoutMs - (int)elapsed;
+  }
+  errno = ETIMEDOUT;
+  return -1;
+}
+
 static int preparedExchange(int fd, TestPreparedCommand *commands, size_t count,
-                             TestPreparedIO *io, RequestDiagnostic *diagnostic) {
-  *diagnostic = (RequestDiagnostic){.commandIndex = -1};
+                            TestPreparedIO *io, size_t batch, const char *name,
+                            TestErrorReport *errors, TestVerification *verification) {
+  size_t mismatchesBefore = verification->mismatches;
   size_t vectorCount = 0;
   for (size_t i = 0; i < count; i++) {
-    size_t parts = commands[i].command.type == SetType ? 3 : 1;
+    size_t parts = commands[i].command.type == SetType ? 2 : 1;
     memcpy(io->vectors + vectorCount, commands[i].parts,
            parts * sizeof(*io->vectors));
     vectorCount += parts;
   }
   size_t sent = 0, received = 0, buffered = 0, consumed = 0;
   while (sent < vectorCount || received < count) {
+    if (io->cancelled && io->cancelled()) {
+      errno = ECANCELED;
+      goto ioError;
+    }
     int progress = 0;
     if (sent < vectorCount) {
       size_t available = vectorCount - sent;
@@ -1310,7 +1389,7 @@ static int preparedExchange(int fd, TestPreparedCommand *commands, size_t count,
         Resp reply = {};
         size_t used = 0;
         int result = preparedReply(io->receiveData + consumed,
-                                     buffered - consumed, io->valueMaxSize, &reply, &used);
+                                     buffered - consumed, io->valueMaxSize < 2 ? 2 : io->valueMaxSize, &reply, &used);
         if (result == 0)
           break;
         if (result < 0) {
@@ -1319,13 +1398,13 @@ static int preparedExchange(int fd, TestPreparedCommand *commands, size_t count,
         }
         CMD *cmd = &commands[received].command;
         if (!replyMatches(cmd, &reply)) {
-          diagnostic->failedCount++;
-          if (diagnostic->commandIndex < 0) {
-            diagnostic->commandIndex = (int)received;
-            expectedReply(cmd, diagnostic->expected, sizeof(diagnostic->expected));
-            observedReply(&reply, diagnostic->actual, sizeof(diagnostic->actual));
-          }
+          if (!verification->firstFailedKey)
+            verification->firstFailedKey = cmd->key.data;
+          if (verification->mismatches < verification->detailLimit)
+            reportMismatch(errors, name, batch, received, cmd, &reply);
+          verification->mismatches++;
         }
+        verification->checked++;
         received++;
         consumed += used;
       }
@@ -1343,77 +1422,64 @@ static int preparedExchange(int fd, TestPreparedCommand *commands, size_t count,
         setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &quickAck, sizeof(quickAck));
       }
 #endif
-      struct pollfd pfd = {.fd = fd,
-          .events = (sent < vectorCount ? POLLOUT : 0) |
-                    (received < count ? POLLIN : 0)};
-      int ready;
-      do {
-        ready = poll(&pfd, 1, 30000);
-      } while (ready < 0 && errno == EINTR);
-      if (ready <= 0 || (pfd.revents & POLLNVAL)) {
-        if (ready == 0)
-          errno = ETIMEDOUT;
-        else if (pfd.revents & POLLNVAL)
-          errno = EBADF;
+      short events = (sent < vectorCount ? POLLOUT : 0) |
+                     (received < count ? POLLIN : 0);
+      if (waitPrepared(fd, events, io) != 0)
         goto ioError;
-      }
     }
   }
-  return diagnostic->failedCount == 0 ? 0 : -1;
+  return verification->mismatches != mismatchesBefore ? 1 : 0;
 
-ioError:
-  // 网络错误可能发生在已发现数据不符之后，保留不符项的预期和实际。
-  if (diagnostic->commandIndex < 0)
-    snprintf(diagnostic->actual, sizeof(diagnostic->actual),
-             "收发失败（已核验 %zu/%zu 条回复）：%s", received, count, strerror(errno));
-  return -1;
-}
-
-int testPreparedRun(int fd, TestPreparedPhase *phase, TestPreparedIO *io,
-                     const char *name, TestCommandStat *stat,
-                     TestErrorReport *errors, size_t *setCount,
-                     uint64_t *setValueBytes) {
-  int noDelay = 1;
-  if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay)) != 0) {
-    testReportObserved(errors, name, "设置测试连接 TCP_NODELAY 成功", strerror(errno));
+ioError: {
+    int error = errno;
+    char step[192], actual[160];
+    size_t index = received < count ? received : count - 1;
+    snprintf(step, sizeof(step), "%s：第 %zu 批 key=%.*s", name, batch,
+             (int)commands[index].command.key.len, commands[index].command.key.data);
+    snprintf(actual, sizeof(actual), "收发失败（已核验 %zu/%zu 条回复）：%s",
+             received, count, strerror(error));
+    testReportObserved(errors, step, "请求发送成功并收到完整有效回复", actual);
     return -1;
   }
-  testStatStart(stat);
+}
+
+// 可多次追加同一阶段的批次。计时仅涵盖实际执行，排除切换等待和重连。
+static int runPrepared(int fd, TestPreparedPhase *phase, TestPreparedIO *io,
+                       const char *name, TestCommandStat *stat, TestErrorReport *errors,
+                       TestVerification *checks,
+                       bool continueOnMismatch) {
+  TestCommandStat elapsed = {};
+  testStatStart(&elapsed);
+  int result = 0;
   for (size_t offset = 0; offset < phase->count;) {
     size_t count = phase->count - offset;
     if (count > io->batchSize)
       count = io->batchSize;
-    RequestDiagnostic diagnostic;
     TestPreparedCommand *commands = phase->commands + offset;
-    if (preparedExchange(fd, commands, count, io, &diagnostic) != 0) {
-      testStatFinish(stat);
-      char step[160];
-      if (diagnostic.commandIndex >= 0) {
-        CMD *cmd = &commands[diagnostic.commandIndex].command;
-        snprintf(step, sizeof(step), "%s：第 %zu 批第 %d 条 %s key=%.*s",
-                 name, offset / io->batchSize + 1, diagnostic.commandIndex + 1,
-                 cmd->type == SetType ? "SET" : cmd->type == GetType ? "GET" : "DEL",
-                 (int)cmd->key.len, cmd->key.data);
-      } else {
-        snprintf(step, sizeof(step), "%s：第 %zu 批（%zu 条命令）",
-                 name, offset / io->batchSize + 1, count);
-        snprintf(diagnostic.expected, sizeof(diagnostic.expected),
-                 "请求发送成功并收到完整有效回复");
-      }
-      testReportObserved(errors, step, diagnostic.expected, diagnostic.actual);
-      return -1;
-    }
-    stat->completed += count;
-    if (setCount != NULL && setValueBytes != NULL) {
-      for (size_t i = 0; i < count; i++) {
-        if (commands[i].command.type == SetType) {
-          (*setCount)++;
-          *setValueBytes += commands[i].command.value.len;
-        }
-      }
+    size_t before = checks->checked;
+    int rc = preparedExchange(fd, commands, count, io, offset / io->batchSize + 1,
+                              name, errors, checks);
+    stat->completed += checks->checked - before;
+    if (rc < 0 || (rc > 0 && !continueOnMismatch)) {
+      result = -1;
+      break;
     }
     offset += count;
   }
-  testStatFinish(stat);
-  return 0;
+  testStatFinish(&elapsed);
+  stat->seconds += elapsed.seconds;
+  stat->started = stat->finished = 1;
+  return result;
+}
+
+int testPreparedRun(int fd, TestPreparedPhase *phase, TestPreparedIO *io,
+                    const char *name, TestCommandStat *stat, TestErrorReport *errors) {
+  TestVerification checks = {.detailLimit = 1};
+  return runPrepared(fd, phase, io, name, stat, errors, &checks, false);
+}
+
+int testPreparedVerify(int fd, TestPreparedPhase *phase, TestPreparedIO *io,
+                       const char *name, TestCommandStat *stat, TestErrorReport *errors,
+                       TestVerification *checks) {
+  return runPrepared(fd, phase, io, name, stat, errors, checks, true);
 }

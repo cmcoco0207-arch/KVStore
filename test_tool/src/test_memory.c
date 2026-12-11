@@ -19,8 +19,6 @@ int memoryTest(struct sockaddr_in *addr, size_t startCount,
   TestPreparedPhase fill = {}, mixed = {}, cleanup = {};
   int fd = -1;
   int passed = 0;
-  size_t completedSets = 0;
-  uint64_t completedSetValueBytes = 0;
 
   size_t mixedSetCount = requestCount / MEMORY_MIXED_PATTERN_SIZE * 3;
   size_t remainder = requestCount % MEMORY_MIXED_PATTERN_SIZE;
@@ -30,14 +28,11 @@ int memoryTest(struct sockaddr_in *addr, size_t startCount,
   size_t keyCount = startCount + mixedSetCount;
   size_t cleanupCount = keyCount - requestCount / MEMORY_MIXED_PATTERN_SIZE;
   if (pool->keyCount != keyCount ||
-      testPreparedPhaseInit(&fill, startCount) != 0 ||
+      testPreparedRangeInit(&fill, pool, SetType, 0, startCount, false) != 0 ||
       testPreparedPhaseInit(&mixed, requestCount) != 0 ||
       testPreparedPhaseInit(&cleanup, cleanupCount) != 0 ||
       testPreparedIOInit(&io, batchSize, pool->valueMaxSize) != 0)
     goto prepareError;
-  for (size_t i = 0; i < startCount; i++)
-    if (testPreparedCommandInit(&fill, i, pool, SetType, i) != 0)
-      goto prepareError;
   size_t nextKey = startCount, lastSetKey = 0;
   for (size_t i = 0; i < requestCount; i++) {
     size_t slot = i % MEMORY_MIXED_PATTERN_SIZE;
@@ -60,14 +55,22 @@ int memoryTest(struct sockaddr_in *addr, size_t startCount,
     testReportObserved(&errors, "准备阶段：连接服务端", "TCP 连接成功", "连接失败");
     goto report;
   }
+  if (keyCount != 0) {
+    uint64_t setBytes = 0;
+    for (size_t i = 0; i < fill.count; i++)
+      setBytes += fill.commands[i].command.value.len;
+    for (size_t i = 0; i < mixed.count; i++) {
+      const CMD *cmd = &mixed.commands[i].command;
+      if (cmd->type == SetType)
+        setBytes += cmd->value.len;
+    }
+    printf("[SET 平均 Value 大小：%d 字节]\n", (int)(setBytes / keyCount));
+  }
   puts("[开始测试]");
   fflush(stdout);
-  if (testPreparedRun(fd, &fill, &io, "预填充：SET", &fillStat, &errors,
-                       &completedSets, &completedSetValueBytes) != 0 ||
-      testPreparedRun(fd, &mixed, &io, "混合请求：SET/GET/DEL", &mixedStat, &errors,
-                       &completedSets, &completedSetValueBytes) != 0 ||
-      testPreparedRun(fd, &cleanup, &io, "清理测试数据：DEL", &cleanupStat, &errors,
-                       NULL, NULL) != 0)
+  if (testPreparedRun(fd, &fill, &io, "预填充：SET", &fillStat, &errors) != 0 ||
+      testPreparedRun(fd, &mixed, &io, "混合请求：SET/GET/DEL", &mixedStat, &errors) != 0 ||
+      testPreparedRun(fd, &cleanup, &io, "清理测试数据：DEL", &cleanupStat, &errors) != 0)
     goto report;
   passed = 1;
   goto report;
@@ -82,9 +85,6 @@ report:
   testStatPrint("预填充 SET", &fillStat);
   testStatPrint("混合 SET/GET/DEL", &mixedStat);
   testStatPrint("清理 DEL", &cleanupStat);
-  if (completedSets != 0)
-    printf("SET 平均 Value 大小：%.1f 字节\n",
-           (double)completedSetValueBytes / completedSets);
   int success = passed && errors.count == 0;
   printf("最终结果：%s\n", success ? "通过" : "失败");
   if (!success)

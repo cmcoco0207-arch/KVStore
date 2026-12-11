@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +24,7 @@
 // 基础测试预生成 1000 个随机长度的 Value，后续命令循环复用。
 #define TEST_VALUE_POOL_SIZE 1000
 #define TEST_KEY_SIZE 32
+#define TEST_VALUE_FRAME_OVERHEAD 32 // RESP 长度头和结尾 CRLF 所需空间
 
 /* -------- defer 宏 -------- */
 #define DEFER_CONCAT_(a, b) a##b
@@ -68,11 +70,12 @@ typedef struct CMD {
   size_t expectedValueLen;
   uint64_t expectedValueHash;
   int compareValueHash;
+  bool expectMissing;
 } CMD;
 
-#define TEST_REPORT_MAX_ERRORS 24
+#define TEST_REPORT_MAX_ERRORS 128
 typedef struct {
-  char messages[TEST_REPORT_MAX_ERRORS][384];
+  char messages[TEST_REPORT_MAX_ERRORS][576];
   size_t count;
   size_t omitted;
 } TestErrorReport;
@@ -117,17 +120,18 @@ typedef struct {
   size_t valueMaxSize;
   char *valueData;
   CharP values[TEST_VALUE_POOL_SIZE];
+  struct iovec valueFrames[TEST_VALUE_POOL_SIZE]; // 已编码的 RESP Bulk String
 } TestDataPool;
 
 int testDataPoolInit(TestDataPool *pool, size_t keyCount,
-                     size_t valueMinSize, size_t valueMaxSize);
+                     size_t valueMinSize, size_t valueMaxSize, uint64_t seed);
 void testDataPoolFree(TestDataPool *pool);
 
 // 准备阶段编码协议头，Value 始终引用数据池；执行阶段只复制 iovec 元数据。
 typedef struct {
   CMD command;
   char header[96];
-  struct iovec parts[3];
+  struct iovec parts[2];
 } TestPreparedCommand;
 
 typedef struct {
@@ -142,18 +146,35 @@ typedef struct {
   size_t valueMaxSize;
   unsigned batchSize;
   size_t maxVectors;
+  bool (*cancelled)(void);
+  int timeoutMs;
 } TestPreparedIO;
 
 int testPreparedPhaseInit(TestPreparedPhase *phase, size_t count);
 int testPreparedCommandInit(TestPreparedPhase *phase, size_t index,
                              TestDataPool *pool, CMDType type, size_t keyIndex);
+void testPreparedBindValue(TestPreparedCommand *command, const TestDataPool *pool,
+                           size_t valueIndex);
+int testPreparedRangeInit(TestPreparedPhase *phase, TestDataPool *pool, CMDType type,
+                          size_t firstKey, size_t count, bool reverse);
+typedef struct {
+  size_t checked;
+  size_t mismatches;
+  size_t detailLimit;
+  const char *firstFailedKey;
+} TestVerification;
+
+// 传输错误返回 -1；完整回复的值差异累计到 verification，继续核验同一节点。
+int testPreparedVerify(int fd, TestPreparedPhase *phase, TestPreparedIO *io,
+                       const char *name, TestCommandStat *stat, TestErrorReport *errors,
+                       TestVerification *verification);
+int testConfigureSocket(int fd);
 void testPreparedPhaseFree(TestPreparedPhase *phase);
 int testPreparedIOInit(TestPreparedIO *io, unsigned batchSize, size_t valueMaxSize);
 void testPreparedIOFree(TestPreparedIO *io);
 int testPreparedRun(int fd, TestPreparedPhase *phase, TestPreparedIO *io,
                      const char *name, TestCommandStat *stat,
-                     TestErrorReport *errors, size_t *setCount,
-                     uint64_t *setValueBytes);
+                     TestErrorReport *errors);
 
 typedef struct {
   size_t *data;

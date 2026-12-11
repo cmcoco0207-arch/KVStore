@@ -1,9 +1,7 @@
 #include "../include/test_store.h"
 
-#define STORE_BATCH_SIZE 10
-
 int storeTest(struct sockaddr_in *addr, size_t requestCount,
-              TestDataPool *pool) {
+              unsigned batchSize, TestDataPool *pool) {
   TestErrorReport errors = {};
   TestPreparedIO io = {};
   TestBatchBuffers controlIO = {};
@@ -12,16 +10,10 @@ int storeTest(struct sockaddr_in *addr, size_t requestCount,
   int passed = 0;
   int fd = -1;
   if (pool->keyCount != requestCount ||
-      testPreparedPhaseInit(&writePhase, requestCount) != 0 ||
-      testPreparedPhaseInit(&readPhase, requestCount) != 0 ||
-      testPreparedIOInit(&io, STORE_BATCH_SIZE, pool->valueMaxSize) != 0)
+      testPreparedRangeInit(&writePhase, pool, SetType, 0, requestCount, false) != 0 ||
+      testPreparedRangeInit(&readPhase, pool, GetType, 0, requestCount, true) != 0 ||
+      testPreparedIOInit(&io, batchSize, pool->valueMaxSize) != 0)
     goto prepareError;
-  for (size_t i = 0; i < requestCount; i++) {
-    if (testPreparedCommandInit(&writePhase, i, pool, SetType, i) != 0 ||
-        testPreparedCommandInit(&readPhase, i, pool, GetType,
-                                  requestCount - 1 - i) != 0)
-      goto prepareError;
-  }
   fflush(stdout);
   fd = creatConnectedFd(addr);
   if (fd == -1) {
@@ -31,7 +23,7 @@ int storeTest(struct sockaddr_in *addr, size_t requestCount,
   puts("[开始测试]");
   fflush(stdout);
   if (testPreparedRun(fd, &writePhase, &io, "关服前写入：SET", &writeStat,
-                       &errors, NULL, NULL) != 0)
+                       &errors) != 0)
     goto report;
 
   CMD shutdownCmd = {.type = ShutdownType};
@@ -56,7 +48,7 @@ int storeTest(struct sockaddr_in *addr, size_t requestCount,
   }
 
   if (testPreparedRun(fd, &readPhase, &io, "重启后核验：GET", &readStat,
-                       &errors, NULL, NULL) != 0)
+                       &errors) != 0)
     goto report;
   passed = 1;
   goto report;

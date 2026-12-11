@@ -15,4 +15,4 @@
 // pool - 入口根据 [common] 的 Value 范围预生成的数据池。
 int syncTest(struct sockaddr_in *masterAddr, struct sockaddr_in *slaveAddrs,
               size_t slaveCount, size_t fullCount, size_t incrCount,
-              size_t steadyCount, TestDataPool *pool);
+              size_t steadyCount, unsigned batchSize, TestDataPool *pool);

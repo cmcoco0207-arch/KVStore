@@ -125,11 +125,11 @@ static int iniGetSize(const char* path, const char* key, size_t def, size_t* out
 
 // 每次运行仅创建一份公共池，选中的测试借用，退出后由入口统一释放。
 static int prepareTestPool(TestDataPool* pool, size_t keyCount,
-                          size_t valueMinSize, size_t valueMaxSize)
+                          size_t valueMinSize, size_t valueMaxSize, size_t valueSeed)
 {
 	puts("[准备测试数据]");
 	fflush(stdout);
-	if (testDataPoolInit(pool, keyCount, valueMinSize, valueMaxSize) != 0)
+	if (testDataPoolInit(pool, keyCount, valueMinSize, valueMaxSize, valueSeed) != 0)
 	{
 		testDataPoolFree(pool);
 		fprintf(stderr, "数据预处理失败：无法创建公共 Key/Value 池\n");
@@ -301,14 +301,31 @@ int main(int argc, char** argv)
 	if ((mode >= 1 && mode <= 3) &&
 		(!iniGetSize(ini, "valueMinSize", TEST_DEFAULT_VALUE_MIN_SIZE, &valueMinSize) ||
 		 !iniGetSize(ini, "valueMaxSize", TEST_DEFAULT_VALUE_MAX_SIZE, &valueMaxSize) ||
-		 valueMinSize > valueMaxSize || valueMaxSize > SIZE_MAX / TEST_VALUE_POOL_SIZE))
+		 valueMinSize > valueMaxSize || valueMaxSize > SIZE_MAX / TEST_VALUE_POOL_SIZE - TEST_VALUE_FRAME_OVERHEAD))
 	{
 		fprintf(stderr, "invalid [common] valueMinSize/valueMaxSize: use positive integer bytes, "
 			"valueMinSize <= valueMaxSize, valueMaxSize <= %zu\n",
-			SIZE_MAX / TEST_VALUE_POOL_SIZE);
+			SIZE_MAX / TEST_VALUE_POOL_SIZE - TEST_VALUE_FRAME_OVERHEAD);
 		return -1;
 	}
 
+
+	size_t valueSeed;
+	if (!iniGetSize(ini, "valueSeed", 0, &valueSeed))
+	{
+		fprintf(stderr, "invalid [common] valueSeed (use a positive integer or omit)\n");
+		return -1;
+	}
+
+	// 兼容只有 [memory] batchSize 的旧配置，公共配置优先。
+	size_t batchSize;
+	int legacyBatch = iniGetInt(ini, "memory", "batchSize", 10);
+	if (!iniGetSize(ini, "batchSize", (size_t)legacyBatch, &batchSize) ||
+	    batchSize < 1 || batchSize > 1024)
+	{
+		fprintf(stderr, "invalid [common] batchSize (1..1024)\n");
+		return -1;
+	}
 
 	if (mode == 1) // 内存压力测试
 	{
@@ -317,13 +334,6 @@ int main(int argc, char** argv)
 		short port = (short)iniGetInt(ini, "memory", "port", 0);
 		size_t startCount = (size_t)iniGetInt(ini, "memory", "startCount", 0);
 		size_t requestCount = (size_t)iniGetInt(ini, "memory", "requestCount", 0);
-		int batchSize = iniGetInt(ini, "memory", "batchSize", 10);
-		if (batchSize <= 0 || batchSize > 1024)
-		{
-			fprintf(stderr, "invalid [memory] batchSize (1..1024)\n");
-			return -1;
-		}
-
 		struct sockaddr_in addr = makeAddr(ip, port);
 		size_t mixedSetCount = requestCount / 5 * 3;
 		size_t remainder = requestCount % 5;
@@ -334,7 +344,7 @@ int main(int argc, char** argv)
 			return -1;
 		}
 		TestDataPool pool = {};
-		if (prepareTestPool(&pool, startCount + mixedSetCount, valueMinSize, valueMaxSize) != 0)
+		if (prepareTestPool(&pool, startCount + mixedSetCount, valueMinSize, valueMaxSize, valueSeed) != 0)
 			return -1;
 		int result = memoryTest(&addr, startCount, requestCount, (unsigned)batchSize, &pool);
 		testDataPoolFree(&pool);
@@ -354,9 +364,9 @@ int main(int argc, char** argv)
 
 		struct sockaddr_in addr = makeAddr(ip, port);
 		TestDataPool pool = {};
-		if (prepareTestPool(&pool, (size_t)count, valueMinSize, valueMaxSize) != 0)
+		if (prepareTestPool(&pool, (size_t)count, valueMinSize, valueMaxSize, valueSeed) != 0)
 			return -1;
-		int result = storeTest(&addr, (size_t)count, &pool);
+		int result = storeTest(&addr, (size_t)count, (unsigned)batchSize, &pool);
 		testDataPoolFree(&pool);
 		return result;
 	}
@@ -445,13 +455,13 @@ int main(int argc, char** argv)
 		}
 		TestDataPool pool = {};
 		if (prepareTestPool(&pool, fullCount + incrCount + steadyCount + 2,
-		                    valueMinSize, valueMaxSize) != 0)
+		                    valueMinSize, valueMaxSize, valueSeed) != 0)
 		{
 			free(saddrs);
 			return -1;
 		}
 		int result = syncTest(&maddr, saddrs, slaveCount, fullCount, incrCount,
-		                      steadyCount, &pool);
+		                      steadyCount, (unsigned)batchSize, &pool);
 		testDataPoolFree(&pool);
 		free(saddrs);
 		return result;
