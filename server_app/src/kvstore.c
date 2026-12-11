@@ -711,7 +711,7 @@ static int syncRDBFromMaster(int masterFd) {
       LOG_ERROR("Cannot request RDB chunk handle=%d offset=%zu", g_slaveHandle, offset);
       goto cleanup;
     }
-    received = recvRDMAData(&rdmaConn, &recvBuffer, 1000);
+    received = recvRDMAData(&rdmaConn, &recvBuffer, 10000);
     if (received == NPOS || received == 0 || !recvBuffer || received > rdbSize - offset) {
       LOG_ERROR("Invalid RDB chunk handle=%d offset=%zu bytes=%zu remaining=%zu",
                 g_slaveHandle, offset, received, rdbSize - offset);
