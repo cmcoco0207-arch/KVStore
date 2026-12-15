@@ -24,7 +24,7 @@ KVStore 是一个使用 C11 编写的类 Redis 键值存储项目。
 
 ### 环境与依赖
 
-- Linux：运行时使用 epoll、eBPF、bpffs；主从全量同步还需要 RDMA 设备（可使用软件 RDMA）。
+- Linux：运行时使用 epoll、eBPF、bpffs。服务启动需要可用的 RDMA 设备（可使用软件 RDMA）。
 - Clang：项目采用 C11，以下示例使用 Clang 构建。
 - CMake 3.16 或更新版本。
 - 开发库：liburing、libbpf、libelf、zlib、libibverbs、librdmacm，以及 POSIX 线程支持。
@@ -41,6 +41,9 @@ sudo apt install build-essential clang cmake liburing-dev libbpf-dev libelf-dev 
 ```
 
 ### 编译
+
+服务端链接本地 NtyCo。默认使用同级目录 `../NtyCo` 中已编译的
+`libntyco.a` 和配套的 `core/` 源码。
 
 ```bash
 cmake -S . -B build \
@@ -87,9 +90,9 @@ sudo mount -t bpf bpf /sys/fs/bpf
 
 脚本检查 `bin/debug/kvstore_sync` 和 `bin/release/kvstore_sync`，为存在的版本设置 `cap_bpf,cap_perfmon,cap_sys_ptrace`；两个版本都存在时会同时设置。它还会创建 `/sys/fs/bpf/kvstore`，将 `/sys/fs/bpf` 设为 `711`，并将 `kvstore` 目录交给当前用户。所需的提权操作由脚本调用 `sudo` 完成。
 
-### 准备 RDMA 设备（主从同步）
+### 准备 RDMA 设备
 
-RDB 全量同步需要主、从两台机器都有可用的 RDMA 设备。没有 RDMA 网卡时，可在两端各自创建一个绑定到现有以太网接口的 Soft-iWARP（`siw`）软件 RDMA 设备。以接口名为 `ens17` 的机器为例：
+每个服务实例启动时都要能打开 RDMA CM 通道，并找到至少一个可访问的 ACTIVE 端口；检查失败会记录原因并退出。如果使用普通以太网卡，可创建 Soft-iWARP（`siw`）软件 RDMA 设备。以接口名为 `ens17` 的机器为例：
 
 ```bash
 ip addr
@@ -98,7 +101,7 @@ sudo rdma link add siw0 type siw netdev ens17
 ibv_devinfo
 ```
 
-将 `ens17` 换成该机器实际用于主从通信、已配置 IP 的网卡名；两端的网卡名可以不同。`siw0` 已存在时无需重复添加。若 `modprobe siw` 失败，需确认当前内核提供 `siw` 模块。软件 RDMA 通过普通网卡和 CPU 实现 RDMA 接口，适合功能验证，性能不代表 RDMA 硬件卸载。
+将 `ens17` 换成该机器实际用于主从通信、已配置 IP 的网卡名；两端的网卡名可以不同。
 
 主库的 RDMA 监听端口在每次全量同步时由系统动态分配；跨主机部署时，从库除了能访问主库的 KV 端口，还必须能访问该临时端口。
 
@@ -187,7 +190,7 @@ redis-cli -h 127.0.0.1 -p 8000 SHUTDOWN
 | `REPLICAOF` | `REPLICAOF ip port` | 连接指定主机并切换为从机                  |
 | `REPLICAOF` | `REPLICAOF NO ONE`  | 解除主从关系并切换为主机                  |
 
-命令定义见 [command.h](server_app/include/command.h)，执行逻辑见 [kvstore.c](server_app/src/kvstore.c)。
+命令定义见 command.h，执行逻辑见 kvstore.c。
 
 ### 服务端配置
 
@@ -197,8 +200,8 @@ redis-cli -h 127.0.0.1 -p 8000 SHUTDOWN
 | 配置项          | 默认值 | 含义                                                                            |
 | --------------- | ------ | ------------------------------------------------------------------------------- |
 | `startPort`     | `8000` | 起始监听端口                                                                    |
-| `portCount`     | `10`   | 连续监听的端口数量；快速开始中设为`1`                                           |
-| `netMode`       | `0`    | 网络模式配置字段；当前实际入口由编译期`NETWORK_SELECT` 决定，使用 Reactor       |
+| `portCount`     | `10`   | 连续监听的端口数量；                                                            |
+| `netMode`       | `0`    | 启动时选择网络模型，`0` 使用 Reactor，`2` 使用单线程 NtyCo 协程                 |
 | `structure`     | `0`    | 存储引擎：`0` 红黑树、`1` 哈希表、`2` 跳表                                      |
 | `aof`           | `0`    | AOF 开关：`0` 关闭、`1` 开启                                                    |
 | `consoleOutput` | `0`    | LOG 终端显示：`1` 显示全部级别、`0` 不显示；两者均记录 INFO 及以上到文件        |
@@ -215,11 +218,13 @@ LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so ../../bin/debug/kvstore_serv
 
 启动参数会显示 `mallocBackend:jemalloc` 或 `mallocBackend:system malloc`，表示当前进程的 `malloc/free` 入口实际使用的分配器。`allocatorMode = 1` 时，`kvs_malloc/kvs_free` 的小块仍由内部内存池管理。
 
-`kvdb` 支持以下取值：
+`kvdb` 的自动模式在服务进程的当前工作目录中查找文件，以文件名开头的十进制时间戳比较新旧。
 
-- `autordb`：在当前工作目录中选择数字文件名前缀最大的 `.rdb.kv` 文件。
-- `auto`：优先选择数字文件名前缀最大的 `.aof.kv` 文件；没有 AOF 文件时再查找快照。
-- 具体文件名：加载指定的 `.rdb.kv` 或 `.aof.kv` 文件。
+- `autordb` 加载最新的 `.rdb.kv`。
+- `autoaof` 加载最新的 `.aof.kv`。
+- `auto` 在两种格式中加载最新的文件。时间戳相同时加载 AOF。
+- 指定文件名时，按扩展名加载该 RDB 或 AOF。
+- 省略 `kvdb`、将值留空或自动模式找不到匹配文件时，从空库启动。
 
 快照文件使用项目自身的序列化格式。
 
@@ -307,6 +312,20 @@ KVStore/
 
 测试会写入或删除数据，主从同步测试会执行 `FLUSHALL`，请使用独立测试实例。
 
+三种测试共用数据池，随机 Value 范围在 `[common]` 中统一配置（单位为字节，包含上下限）：
+
+```ini
+[common]
+mode = 1
+valueMinSize = 1
+valueMaxSize = 10240
+batchSize = 100
+```
+
+两项必须是正整数且 `valueMinSize <= valueMaxSize`；不填时分别默认 1、10240。设为相同值可测试固定长度，例如均为 4096 即所有 Value 为 4 KiB。接收缓冲与回复核验会随上限调整。数据池预分配约 `1000 × valueMaxSize` 字节，设置较大范围时需考虑客户端内存。每次运行由入口统一创建一份数据池，所选测试引用同一份池，退出时统一释放。默认使用准备数据池时的纳秒时间戳作为种子。要让多轮压测或不同模式使用相同样本，在 `[common]` 设置相同的正整数 `valueSeed`（例如 42），并保持 Value 范围一致。
+
+三种测试的 SET、GET、DEL 都通过同一接口批量发送并逐条核验回复。`[common] batchSize` 控制每个连接每批最多发送的命令数，取值 1～1024，设为 1 时逐条收发。省略时沿用旧配置中的 `[memory] batchSize`，两处都省略时默认 10。
+
 ### 内存压力测试
 
 将 `test.ini` 的 `[common]` 中的 `mode` 设为 `1`，并配置：
@@ -317,10 +336,9 @@ ip = 127.0.0.1
 port = 8000
 startCount = 1000000
 requestCount = 500000
-batchSize = 10
 ```
 
-测试工具先生成 1000 个长度随机的 Value 和所需 key，再依次预填充 `startCount` 条数据、执行 `requestCount` 条混合请求，最后删除本次写入且尚未删除的 key。混合请求每五条按 `3 SET + 1 GET + 1 DEL` 组织。`batchSize` 控制每次最多连续发送的命令数，范围为 1～1024，未配置时默认 10。报告分别显示预填充、混合请求和清理阶段的命令数、耗时与 QPS，并统计已完成 SET 的平均 Value 大小。
+测试工具在计时前生成 1000 个长度落在 `[valueMinSize, valueMaxSize]` 范围内的 Value 和所需 key，并准备完整操作序列、RESP 协议头和收发缓冲。执行时通过 `sendmsg` 引用共享 Value 池，交替发送和接收，直接在接收缓冲上核验回复，避免重复生成数据、编码协议和复制 Value。在 `[准备测试数据]` 和 `[开始测试]` 之间打印预填充和混合请求中所有计划 SET 的平均 Value 大小。预处理不计入阶段耗时。然后依次预填充 `startCount` 条数据、执行 `requestCount` 条混合请求，最后删除本次写入且尚未删除的 key。混合请求每五条按 `3 SET + 1 GET + 1 DEL` 组织。报告分别显示预填充、混合请求和清理阶段的命令数、耗时与 QPS。
 
 ### 持久化测试
 
@@ -333,12 +351,14 @@ port = 8000
 count = 100000
 ```
 
+持久化测试使用公共 Key/Value 池，提前准备写入与逆序读取操作序列，并输出相同的预处理提示；重启后使用同一份池逐字节核验。
+
 1. 在独立测试实例的服务端配置中选择持久化及重启加载方式。测试工具不切换 RDB/AOF 模式。
 2. 运行测试工具；工具写入 `count` 条数据后发送 `SHUTDOWN`。
 3. 服务端退出后，在原运行目录重启，使其加载刚保存的数据。
 4. 回到测试工具终端按回车，逐项核验重启后的 Value 是否与写入时相同。
 
-写入和读取每批最多发送 10 条命令。报告分别显示写入和核验阶段的命令数、耗时、QPS，以及首条数据不一致的 key 与实际回复。
+报告分别显示写入和核验阶段的命令数、耗时、QPS，以及首条数据不一致的 key 与实际回复。
 
 ### 主从同步测试
 
@@ -356,11 +376,15 @@ steadyCount = 30000
 
 先在独立运行目录启动配置中对应的主、从实例，配置相同的存储引擎，并将 `portCount` 设为 `1`。测试工具会自动触发从机执行 `REPLICAOF`，无需提前建立主从关系。
 
+主从同步的全量数据、循环写入、覆盖前的旧值以及阶段结束标记均引用公共池中的 Value；不再单独生成字符串或通过宏指定大 Value 比例。`FULL_`、`SWITCH_`、`LIVE_` 前缀的 Key 在预处理阶段生成，覆盖后的最终值随循环轮次从池中选择，核验使用相同映射。要测试大 Value，直接调整 `[common]` 的范围。
+
 也可以在 `slaves` 中配置多个 `IP:端口`，测试多台从机。`fullCount` 控制全量数据规模，`incrCount` 是切换期间循环写入使用的普通 key 池大小，实际写入次数取决于切换阶段持续时间；`steadyCount` 控制主从关系建立后的业务操作数。
 
 仓库中的 `test.ini` 可能包含当前开发环境的地址，运行前请将 `masterIp` 和 `slaves` 改为用于 RDMA 通信的实际 IP。使用绑定到物理网卡的软件 RDMA 设备时，不要将对端地址写成 `127.0.0.1`。
 
-测试结束后检查每台从机的阶段验证结果、环境恢复报告和“最终结果”。工具会尝试清空测试数据，并把从机恢复为独立主机。
+测试前先对主机和全部从机执行 `REPLICAOF NO ONE`，解除可能残留的复制关系，再逐台执行 `FLUSHALL` 并确认 `DBSIZE = 0`，然后填充数据并建立主从关系。成功、失败和收到 Ctrl+C/SIGTERM 均走同一结束恢复路径：停止写入并结束切换线程，解除所有节点的复制关系，清空主从数据，最后用新连接复查各节点 `DBSIZE = 0`。每项恢复操作最多重试三次，某节点失败仍继续处理其他节点。
+
+报告显示 `环境恢复：成功/失败`；失败时指出具体节点、解除复制/清空/复查中的失败步骤和实际响应。这里恢复的是“所有节点独立运行且为空库”的测试基线，不备份或恢复测试前的业务数据。节点退出或无法连接时会报告恢复失败。
 
 ### 性能测试
 

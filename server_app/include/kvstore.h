@@ -8,11 +8,6 @@
 #include <arpa/inet.h>
 #include "base.h"
 
-#define NETWORK_REACTOR 	0
-#define NETWORK_PROACTOR	1
-#define NETWORK_NTYCO		2
-
-#define NETWORK_SELECT		NETWORK_REACTOR
 
 
 
@@ -29,8 +24,8 @@ typedef int (*msg_handler)(int key, CharP* msg, char** response, int* replyLen);
 extern int reactor_init(unsigned short port, msg_handler handler);
 extern int reactor_run(void);
 extern int reactor_watch_read_fd(int fd, int (*callback)(int));
-//extern int proactor_start(unsigned short port, msg_handler handler);
-//extern int ntyco_start(unsigned short port, msg_handler handler);
+void registerConnectionCloseCB(void (*cb)(int fd));
+int r_init_server(unsigned short port);
 
 
 typedef struct kvs_array_item_s {

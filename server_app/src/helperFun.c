@@ -375,6 +375,12 @@ static int loadConfigurationFile(Configuration *config, const char *configFile,
     } else if (strcmp(key, "portCount") == 0) {
       config->portCount = val;
     } else if (strcmp(key, "netMode") == 0) {
+      if (strcmp(value, "0") != 0 && strcmp(value, "2") != 0) {
+        if (warning && warningSize)
+          snprintf(warning, warningSize, "Unsupported netMode: %.60s (use 0 or 2)", value);
+        fclose(file);
+        return -1;
+      }
       config->netMode = val;
     } else if (strcmp(key, "structure") == 0) {
       config->structure = val;

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "base.h"
+#include "coroutine.h"
 #include "kvlog.h"
 #include "protocol.h"
 #include "resp.h"
@@ -44,8 +45,6 @@
 #define MAX_COPY_BUFFER_BYTES (64U * 1024U * 1024U)
 #define RDB_READY_PREFIX "+RDBRDMAREADY2 "
 
-extern void registerConnectionCloseCB(void (*cb)(int fd));
-
 // SyncTool g_sync;
 RBTree g_rbTree;
 HashTable g_hash;
@@ -63,7 +62,7 @@ pid_t g_syncAppPid = -1; // 同步进程的pid
 
 static pid_t g_serverPid;
 static volatile sig_atomic_t g_serviceReady;
-static int g_childLogPipe[2] = {-1, -1};
+static int g_childLogSockets[2] = {-1, -1};
 static volatile sig_atomic_t g_childLogOverflow;
 typedef struct {
   pid_t pid;
@@ -318,10 +317,10 @@ static void sigchldHandler(int sig __attribute__((unused))) {
     }
     if (WIFEXITED(status) || WIFSIGNALED(status)) {
       ChildExitLog event = {.pid = pid, .status = status};
-      // 小于 PIPE_BUF 的非阻塞写，信号处理函数不调用 malloc/stdio/LOG。
+      // 每条通知对应一个消息，信号处理函数只做非阻塞发送。
       ssize_t written;
       do {
-        written = write(g_childLogPipe[1], &event, sizeof(event));
+        written = send(g_childLogSockets[1], &event, sizeof(event), MSG_NOSIGNAL);
       } while (written < 0 && errno == EINTR);
       if (written != sizeof(event))
         g_childLogOverflow = 1;
@@ -343,7 +342,7 @@ static int logChildExits(int fd) {
   }
   if (g_childLogOverflow) {
     g_childLogOverflow = 0;
-    LOG_WARN("Child exit log pipe full; some exit details were dropped");
+    LOG_WARN("Child exit notifications were dropped");
   }
   return 0;
 }
@@ -1884,12 +1883,11 @@ static void printWelcome(void) {
 static void printGoodbye(void) {
   // 防止子进程退出时打印 Goodbye，影响父进程
   if (getpid() == g_serverPid) {
-    if (g_childLogPipe[0] >= 0)
-      logChildExits(g_childLogPipe[0]);
+    if (g_childLogSockets[0] >= 0)
+      logChildExits(g_childLogSockets[0]);
     if (g_serviceReady)
       printf("Goodbye\n");
   }
-  // 退出时由内核关闭管道，避免 SIGCHLD 回调写入已关闭读端而触发 SIGPIPE。
 }
 
 static void stopSignalHandler(int signalValue) {
@@ -1960,8 +1958,10 @@ int main(int argc, char *argv[]) {
   }
 
   // 注册 SIGCHLD 信号处理函数，避免僵尸进程
-  if (pipe2(g_childLogPipe, O_NONBLOCK | O_CLOEXEC) != 0) {
-    LOG_ERROR("Child exit log pipe initialization failed: %s", strerror(errno));
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0,
+                 g_childLogSockets) != 0) {
+    LOG_ERROR("Child exit notification socket initialization failed: %s",
+              strerror(errno));
     return -1;
   }
   struct sigaction sa;
@@ -1988,24 +1988,23 @@ int main(int argc, char *argv[]) {
 
   registerEventInputCB(kvsEventCB);
   int serverResult = 0;
-#if (NETWORK_SELECT == NETWORK_REACTOR)
-  registerConnectionCloseCB(onConnectionClosed);
-  serverResult = reactor_init(port, msgInputCB);
-  if (serverResult == 0) {
-    serverResult = reactor_watch_read_fd(g_childLogPipe[0], logChildExits);
-    if (serverResult != 0)
-      LOG_ERROR("Child exit log registration failed: %s", strerror(errno));
+  if (_config.netMode == eCoroutine) {
+    serverResult = ntyco_init(port, msgInputCB, onConnectionClosed);
+    if (serverResult == 0)
+      serverResult = ntyco_watch_read_fd(g_childLogSockets[0], logChildExits);
+  } else {
+    registerConnectionCloseCB(onConnectionClosed);
+    serverResult = reactor_init(port, msgInputCB);
+    if (serverResult == 0)
+      serverResult = reactor_watch_read_fd(g_childLogSockets[0], logChildExits);
   }
   if (serverResult == 0) {
-    logChildExits(g_childLogPipe[0]);
+    logChildExits(g_childLogSockets[0]);
     printWelcome();
-    serverResult = reactor_run();
+    serverResult = _config.netMode == eCoroutine ? ntyco_run() : reactor_run();
+  } else {
+    LOG_ERROR("Network initialization failed netMode=%d", _config.netMode);
   }
-#elif (NETWORK_SELECT == NETWORK_PROACTOR)
-  ntyco_start(port, kvs_protocol);
-#elif (NETWORK_SELECT == NETWORK_NTYCO)
-  proactor_start(port, kvs_protocol);
-#endif
 
   dest_kvengine();
   if (_config.allocatorMode == 1)
