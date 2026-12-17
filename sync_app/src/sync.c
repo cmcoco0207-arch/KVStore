@@ -22,7 +22,7 @@
 #include "syncQueue.h"
 // #define UDS_PATH "/tmp/kvstore_uds_server.sock"
 #define SyncQueueSize 0x4000
-#define BufferQueueSize 0x4000
+#define BufferQueueSize 0x8000
 #define SyncPollIntervalMs 20
 #define QueryValueTimeoutMs 30000
 

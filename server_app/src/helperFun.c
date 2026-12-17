@@ -602,27 +602,46 @@ int startSyncAppProcess(Configuration *config, int *appPid) {
   return 0;
 }
 void cleaupSyncAppProcess(int appPid) {
+  if (appPid <= 0)
+    return;
 
-  if (appPid > 0) {
-    LOG_INFO("Kill sync app (pid=%d)...", appPid);
-    kill(appPid, SIGTERM); // 优雅关闭
+  int status;
+  pid_t result;
+  // SIGCHLD 处理函数可能已经回收了同步进程。
+  for (int attempt = 0; attempt <= 10; attempt++) {
+    do {
+      result = waitpid(appPid, &status, WNOHANG);
+    } while (result < 0 && errno == EINTR);
 
-    // 等待最多 1 秒
-    int status;
-    for (int i = 0; i < 10; i++) {
-      if (waitpid(appPid, &status, WNOHANG) > 0) {
-        LOG_INFO("sync_app exited");
-        break;
+    if (result > 0 || (result < 0 && errno == ECHILD)) {
+      LOG_INFO("sync_app exited, pid=%d", appPid);
+      return;
+    }
+    if (result < 0) {
+      LOG_ERROR("waitpid for sync_app pid=%d failed: %s", appPid, strerror(errno));
+      return;
+    }
+    if (attempt == 10)
+      break;
+    if (attempt == 0) {
+      LOG_INFO("Kill sync app (pid=%d)...", appPid);
+      if (kill(appPid, SIGTERM) != 0 && errno != ESRCH) {
+        LOG_ERROR("SIGTERM for sync_app pid=%d failed: %s", appPid, strerror(errno));
+        return;
       }
-      usleep(100 * 1000);
     }
-
-    // 没有退出则强制关闭
-    if (kill(appPid, 0) == 0) {
-      kill(appPid, SIGKILL);
-      waitpid(appPid, &status, 0);
-    }
+    usleep(100 * 1000);
   }
+
+  if (kill(appPid, SIGKILL) != 0 && errno != ESRCH) {
+    LOG_ERROR("SIGKILL for sync_app pid=%d failed: %s", appPid, strerror(errno));
+    return;
+  }
+  do {
+    result = waitpid(appPid, &status, 0);
+  } while (result < 0 && errno == EINTR);
+  if (result < 0 && errno != ECHILD)
+    LOG_ERROR("waitpid for sync_app pid=%d failed: %s", appPid, strerror(errno));
 }
 int existProcess(int appPid) {
   if (kill(appPid, 0) == 0)

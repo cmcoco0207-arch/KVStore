@@ -9,17 +9,18 @@
 #include <time.h>
 
 // 业务 Key/Value 均取自入口创建的公共池；Key 前缀在预处理阶段一次性生成。
-#define SYNC_IO_TIMEOUT_MS 10000
-#define SYNC_LARGE_IO_TIMEOUT_MS 30000
-#define SYNC_SWITCH_TIMEOUT_MS 120000
-#define SYNC_MARKER_TIMEOUT_MS 120000
+#define SYNC_IO_TIMEOUT_MS 3000
+#define SYNC_BATCH_IO_TIMEOUT_MS 5000
+#define SYNC_LARGE_IO_TIMEOUT_MS 10000
+#define SYNC_SWITCH_TIMEOUT_MS 45000
+#define SYNC_MARKER_TIMEOUT_MS 15000
 #define SYNC_MARKER_RETRY_MS 100
 #define SYNC_VERIFY_IO_TIMEOUT_MS 1000
 #define SYNC_TRANSITION_MAX_BYTES (64U * 1024U * 1024U)
 #define SYNC_DETAIL_SIZE 192
 #define SYNC_VERIFY_FAILURE_DETAILS 8
 #define SYNC_CONNECT_TIMEOUT_MS 1000
-#define SYNC_RESET_ATTEMPTS 3
+#define SYNC_RESET_ATTEMPTS 2
 
 // key 使用有界集合循环写入，按序号重建最终期望的池内 Value。
 typedef struct {
@@ -988,6 +989,7 @@ int syncTest(struct sockaddr_in *masterAddr, struct sockaddr_in *slaveAddrs,
     goto release;
   }
   io.cancelled = syncCancelled;
+  io.timeoutMs = SYNC_BATCH_IO_TIMEOUT_MS;
   puts("[开始测试]");
   fflush(stdout);
   if (restoreEnvironment(masterAddr, slaveAddrs, slaveCount, "准备阶段", &errors) != 0)
