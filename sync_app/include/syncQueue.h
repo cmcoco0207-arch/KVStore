@@ -23,6 +23,7 @@ int syncQueueInit(BufferQueue *queue, size_t capacity);
 void syncQueueDestroy(BufferQueue *queue);
 
 size_t syncQueueLength(BufferQueue *queue);
+Buffer *syncQueueAt(BufferQueue *queue, size_t offset);
 Buffer *syncQueueFront(BufferQueue *queue);
 int syncQueueEnqueue(BufferQueue *queue, const Buffer *data);
 int syncQueueDequeue(BufferQueue *queue, Buffer *data);

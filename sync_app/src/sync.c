@@ -23,6 +23,7 @@
 // #define UDS_PATH "/tmp/kvstore_uds_server.sock"
 #define SyncQueueSize 0x4000
 #define BufferQueueSize 0x8000
+#define SendBatchSize 32
 #define SyncPollIntervalMs 20
 #define QueryValueTimeoutMs 30000
 
@@ -35,7 +36,7 @@ typedef struct SyncTool {
   int flag;
   atomic_bool cmdQueueOverflow;
   // 捕获线程更新，消费线程每秒在已有 mutex 下取走这一窗口的计数。
-  size_t enqueued, dropped, capturePeak;
+  // size_t enqueued, dropped, capturePeak;
 
   int udsFd;
   int (*queryFun)(SyncSlaveDev *);       // 查询可用的从机信息
@@ -45,16 +46,16 @@ typedef struct SyncTool {
 SyncTool g_syncTool;
 
 // 仅 doRun 线程访问，时间按 CLOCK_MONOTONIC 累加。
-static struct {
-  size_t dequeued, udsQueries, sends, sentBytes, replies, sendPeak;
-  long long dispatchNs, udsNs, sendNs, replyNs, sinceNs;
-} stats;
+// static struct {
+//   size_t dequeued, udsQueries, sends, sentBytes, replies, sendPeak;
+//   long long dispatchNs, udsNs, sendNs, replyNs, sinceNs;
+// } stats;
 
-static long long monotonicNs(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (long long)ts.tv_sec * 1000000000 + ts.tv_nsec;
-}
+// static long long monotonicNs(void) {
+//   struct timespec ts;
+//   clock_gettime(CLOCK_MONOTONIC, &ts);
+//   return (long long)ts.tv_sec * 1000000000 + ts.tv_nsec;
+// }
 
 // 设备数组，用于pin map和主服务同步状态
 SyncSlaveDev g_syncDevs[SyncSlaveDevSize] = {};
@@ -106,7 +107,7 @@ static int queueEnqueue(SyncCMDQueue *queue, SyncCMD *data, size_t *depth) {
   queue->buffer[current_tail & queue->mask] = *data;
 
   atomic_store_explicit(&queue->tail, current_tail + 1, memory_order_release);
-  ++*depth;
+  // ++*depth;
   return 0;
 }
 
@@ -387,12 +388,12 @@ int handleEventCB(void *ctx, void *data, size_t size) {
   }
 
   pthread_mutex_lock(&g_syncTool.mutex);
-  if (queued)
-    g_syncTool.enqueued++;
-  else
-    g_syncTool.dropped++;
-  if (depth > g_syncTool.capturePeak)
-    g_syncTool.capturePeak = depth;
+  // if (queued)
+  //   g_syncTool.enqueued++;
+  // else
+  //   g_syncTool.dropped++;
+  // if (depth > g_syncTool.capturePeak)
+  //   g_syncTool.capturePeak = depth;
   g_syncTool.flag = 1;
   pthread_cond_signal(&g_syncTool.cond);
   pthread_mutex_unlock(&g_syncTool.mutex);
@@ -603,19 +604,28 @@ cleanup:
 
 // 尝试发送缓存队列中的所有数据，IO不可用导致的发送中断都会return 0，发生错误return -1
 static int tryToSend(int fd, SyncDevEle *dev) {
-  while (syncQueueLength(&dev->sendQueue) != 0) {
-    Buffer *buffer = syncQueueFront(&dev->sendQueue);
-    if (buffer == NULL || buffer->buf == NULL
-        || buffer->offset > buffer->len) {
-      errno = EINVAL;
-      return -1;
+  BufferQueue *queue = &dev->sendQueue;
+  struct iovec iov[SendBatchSize];
+  struct msghdr msg = {.msg_iov = iov};
+  while ((msg.msg_iovlen = syncQueueLength(queue)) != 0) {
+    if (msg.msg_iovlen > SendBatchSize)
+      msg.msg_iovlen = SendBatchSize;
+    for (size_t i = 0; i < msg.msg_iovlen; i++) {
+      Buffer *buffer = syncQueueAt(queue, i);
+      if (buffer == NULL || buffer->buf == NULL || buffer->offset >= buffer->len) {
+        errno = EINVAL;
+        return -1;
+      }
+      iov[i].iov_base = buffer->buf + buffer->offset;
+      iov[i].iov_len = buffer->len - buffer->offset;
     }
 
-    size_t pendingLen = buffer->len - buffer->offset;
-    stats.sends++;
-    ssize_t res = send(fd, buffer->buf + buffer->offset, pendingLen, 0);
-    if (res == 0)
+    // stats.sends++;
+    ssize_t res = sendmsg(fd, &msg, MSG_NOSIGNAL);
+    if (res == 0) {
+      errno = EPIPE;
       return -1;
+    }
 
     if (res < 0) {
       if (errno == EINTR)
@@ -625,16 +635,23 @@ static int tryToSend(int fd, SyncDevEle *dev) {
       return -1;
     }
 
-    stats.sentBytes += (size_t)res;
-    buffer->offset += (size_t)res;
-    if (buffer->offset < buffer->len)
-      return 0;
-
-    Buffer completed = {};
-    if (syncQueueDequeue(&dev->sendQueue, &completed) != 0)
-      return -1;
-    free(completed.buf);
-    dev->pendingACK++;
+    // stats.sentBytes += (size_t)res;
+    // 一次短写可以跨过多条命令；只给完整送入 TCP 的命令计应答。
+    size_t remaining = (size_t)res;
+    for (size_t i = 0; i < msg.msg_iovlen; i++) {
+      if (remaining < iov[i].iov_len) {
+        syncQueueFront(queue)->offset += remaining;
+        return 0;
+      }
+      remaining -= iov[i].iov_len;
+      Buffer completed;
+      if (syncQueueDequeue(queue, &completed) != 0) {
+        errno = EINVAL;
+        return -1;
+      }
+      free(completed.buf);
+      dev->pendingACK++;
+    }
   }
   return 0;
 }
@@ -644,7 +661,7 @@ static size_t countRespCommand(int slot, char *buffer, size_t bufferLen,
 
 // 发送待同步的数据
 static void syncData() {
-  long long begin = monotonicNs();
+  // long long begin = monotonicNs();
   struct pollfd devFds[SyncSlaveDevSize];
   memset(devFds, 0, sizeof(devFds));
   for (int i = 0; i < SyncSlaveDevSize; i++)
@@ -675,8 +692,8 @@ static void syncData() {
   }
 
   // 再接收应答数据
-  long long sent = monotonicNs();
-  stats.sendNs += sent - begin;
+  // long long sent = monotonicNs();
+  // stats.sendNs += sent - begin;
   memset(devFds, 0, sizeof(devFds));
   for (int i = 0; i < SyncSlaveDevSize; i++)
     devFds[i].fd = -1;
@@ -737,7 +754,7 @@ static void syncData() {
         size_t usedLen = countRespCommand(i, dev->recvBuffer,
                                           dev->recvBufferLen,
                                           &replyCount, &errorCount);
-        stats.replies += replyCount;
+        // stats.replies += replyCount;
 
         if (replyCount > dev->pendingACK) {
           LOG_ERROR("bypass reply count mismatch slot=%d handle=%d replies=%zu pending=%zu",
@@ -775,7 +792,7 @@ static void syncData() {
       }
     }
   }
-  stats.replyNs += monotonicNs() - sent;
+  // stats.replyNs += monotonicNs() - sent;
 }
 
 static int hasPendingSyncIO() {
@@ -817,6 +834,7 @@ static void setWaitTimeout(struct timespec *timeout, long timeoutMs) {
 // 解析连续的RESP应答，返回下一个未消费字节的下标
 static size_t countRespCommand(int slot, char *buffer, size_t bufferLen,
                         size_t *replyCount, size_t *errorCount) {
+  (void)slot; // 仅首条异常应答诊断使用。
   size_t pos = 0;
 
   if (replyCount == NULL)
@@ -852,16 +870,16 @@ static size_t countRespCommand(int slot, char *buffer, size_t bufferLen,
     }
 
     if (replyError && errorCount != NULL) {
-      if (*errorCount == 0) {
-        // 只记录单行应答的有界前缀，避免输出 bulk 数据。
-        size_t len = 0;
-        if (resp.type == eError || resp.type == eString || resp.type == eIntegers)
-          while (len < usedLen && len < 96 && buffer[pos + len] >= ' '
-                 && buffer[pos + len] <= '~')
-            len++;
-        LOG_ERROR("first bypass error slot=%d handle=%d type=%d reply=%.*s",
-                  slot, g_devArray[slot].devId, resp.type, (int)len, buffer + pos);
-      }
+      // if (*errorCount == 0) {
+      //   // 只记录单行应答的有界前缀，避免输出 bulk 数据。
+      //   size_t len = 0;
+      //   if (resp.type == eError || resp.type == eString || resp.type == eIntegers)
+      //     while (len < usedLen && len < 96 && buffer[pos + len] >= ' '
+      //            && buffer[pos + len] <= '~')
+      //       len++;
+      //   LOG_ERROR("first bypass error slot=%d handle=%d type=%d reply=%.*s",
+      //             slot, g_devArray[slot].devId, resp.type, (int)len, buffer + pos);
+      // }
       (*errorCount)++;
     }
 
@@ -872,34 +890,34 @@ static size_t countRespCommand(int slot, char *buffer, size_t bufferLen,
   return pos;
 }
 
-static void reportStats(int final) {
-  long long now = monotonicNs();
-  long long elapsed = now - stats.sinceNs;
-  if (!final && elapsed < 1000000000)
-    return;
-  pthread_mutex_lock(&g_syncTool.mutex);
-  size_t in = g_syncTool.enqueued, dropped = g_syncTool.dropped;
-  size_t peak = g_syncTool.capturePeak;
-  g_syncTool.enqueued = g_syncTool.dropped = g_syncTool.capturePeak = 0;
-  pthread_mutex_unlock(&g_syncTool.mutex);
-  if (in || dropped || stats.dequeued || stats.sends || stats.replies) {
-    LOG_INFO("replication stats elapsed_ms=%lld enqueued=%zu dequeued=%zu dropped=%zu capture_peak=%zu "
-             "dispatch_ms=%.2f uds_queries=%zu uds_ms=%.2f send_ms=%.2f reply_ms=%.2f "
-             "send_calls=%zu sent_bytes=%zu replies=%zu send_queue_peak=%zu",
-             elapsed / 1000000, in, stats.dequeued, dropped, peak, stats.dispatchNs / 1e6,
-             stats.udsQueries, stats.udsNs / 1e6, stats.sendNs / 1e6, stats.replyNs / 1e6,
-             stats.sends, stats.sentBytes, stats.replies, stats.sendPeak);
-  }
-  memset(&stats, 0, sizeof(stats));
-  stats.sinceNs = now;
-}
+// static void reportStats(int final) {
+//   long long now = monotonicNs();
+//   long long elapsed = now - stats.sinceNs;
+//   if (!final && elapsed < 1000000000)
+//     return;
+//   pthread_mutex_lock(&g_syncTool.mutex);
+//   size_t in = g_syncTool.enqueued, dropped = g_syncTool.dropped;
+//   size_t peak = g_syncTool.capturePeak;
+//   g_syncTool.enqueued = g_syncTool.dropped = g_syncTool.capturePeak = 0;
+//   pthread_mutex_unlock(&g_syncTool.mutex);
+//   if (in || dropped || stats.dequeued || stats.sends || stats.replies) {
+//     LOG_INFO("replication stats elapsed_ms=%lld enqueued=%zu dequeued=%zu dropped=%zu capture_peak=%zu "
+//              "dispatch_ms=%.2f uds_queries=%zu uds_ms=%.2f send_ms=%.2f reply_ms=%.2f "
+//              "send_calls=%zu sent_bytes=%zu replies=%zu send_queue_peak=%zu",
+//              elapsed / 1000000, in, stats.dequeued, dropped, peak, stats.dispatchNs / 1e6,
+//              stats.udsQueries, stats.udsNs / 1e6, stats.sendNs / 1e6, stats.replyNs / 1e6,
+//              stats.sends, stats.sentBytes, stats.replies, stats.sendPeak);
+//   }
+//   memset(&stats, 0, sizeof(stats));
+//   stats.sinceNs = now;
+// }
 
 static void *doRun(void *arg) {
   (void)arg;
   int exit = 0;
   int syncCount = 0;
   int res = 0;
-  stats.sinceNs = monotonicNs();
+  // stats.sinceNs = monotonicNs();
 
   while (1) {
     SyncCMD cmd = {};
@@ -908,7 +926,7 @@ static void *doRun(void *arg) {
     updateDevArray(); // 查询可用的从机信息
 
     while (queueDequeue(&g_syncTool.cmdQueue, &cmd) == 0) {
-      stats.dequeued++;
+      // stats.dequeued++;
       // 事件可能在本轮查询 map 之后才入队；按捕获时的目标及时建立连接。
       int needsUpdate = 0;
       for (int i = 0; i < SyncSlaveDevSize; i++) {
@@ -937,10 +955,10 @@ static void *doRun(void *arg) {
       if (cmd.valueLen == VALUE_OVERSIZED_FLAG
           && cmd.opr == 1) { // SET 操作但没有 value，查询 value
         // 查询 value
-        long long begin = monotonicNs();
+        // long long begin = monotonicNs();
         int queryResult = queryValue(&cmd);
-        stats.udsQueries++;
-        stats.udsNs += monotonicNs() - begin;
+        // stats.udsQueries++;
+        // stats.udsNs += monotonicNs() - begin;
         if (queryResult != 0) {
           LOG_ERROR("oversized value query failed key_len=%zu", cmd.keyLen);
           free(cmd.key);
@@ -955,14 +973,14 @@ static void *doRun(void *arg) {
       // 转换为Resp
       char *buffer = NULL;
       size_t bufferLen = 0;
-      long long begin = monotonicNs();
+      // long long begin = monotonicNs();
       res = syncCMDToString(&cmd, &buffer, &bufferLen);
       if (res != 0 || buffer == NULL) {
         LOG_ERROR("bypass command serialization failed opr=%u key_len=%zu value_len=%zu",
                   cmd.opr, cmd.keyLen, cmd.valueLen);
         free(cmd.key);
         free(cmd.value);
-        stats.dispatchNs += monotonicNs() - begin;
+        // stats.dispatchNs += monotonicNs() - begin;
         continue;
       }
 
@@ -986,23 +1004,24 @@ static void *doRun(void *arg) {
           if (syncQueueEnqueue(&dev->sendQueue, &sendBuffer) != 0) {
             free(sendBuffer.buf);
             disableDev(i, "send queue is full");
-          } else {
-            size_t depth = syncQueueLength(&dev->sendQueue);
-            if (depth > stats.sendPeak)
-              stats.sendPeak = depth;
           }
+          // else {
+          //   size_t depth = syncQueueLength(&dev->sendQueue);
+          //   if (depth > stats.sendPeak)
+          //     stats.sendPeak = depth;
+          // }
         }
       }
 
       free(buffer);
       free(cmd.key);
       free(cmd.value);
-      stats.dispatchNs += monotonicNs() - begin;
+      // stats.dispatchNs += monotonicNs() - begin;
 
       syncCount++;
       if ((syncCount & 0xFF) == 0) {
         syncData();
-        reportStats(0);
+        // reportStats(0);
       }
     }
 
@@ -1012,7 +1031,7 @@ static void *doRun(void *arg) {
     }
 
     syncData();
-    reportStats(exit);
+    // reportStats(exit);
 
     if (exit)
       break;

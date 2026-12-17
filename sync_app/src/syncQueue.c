@@ -46,16 +46,20 @@ size_t syncQueueLength(BufferQueue *queue) {
   return currentTail - currentHead;
 }
 
-Buffer *syncQueueFront(BufferQueue *queue) {
+Buffer *syncQueueAt(BufferQueue *queue, size_t offset) {
   if (queue == NULL || queue->buffer == NULL)
     return NULL;
 
   size_t currentHead = atomic_load_explicit(&queue->head, memory_order_relaxed);
   size_t currentTail = atomic_load_explicit(&queue->tail, memory_order_acquire);
-  if (currentHead == currentTail)
+  if (offset >= currentTail - currentHead)
     return NULL;
 
-  return &queue->buffer[currentHead & queue->mask];
+  return &queue->buffer[(currentHead + offset) & queue->mask];
+}
+
+Buffer *syncQueueFront(BufferQueue *queue) {
+  return syncQueueAt(queue, 0);
 }
 
 int syncQueueEnqueue(BufferQueue *queue, const Buffer *data) {
