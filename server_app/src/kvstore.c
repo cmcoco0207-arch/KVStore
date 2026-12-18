@@ -1939,7 +1939,7 @@ int main(int argc, char *argv[]) {
   }
 
   if (_config.allocatorMode == 1) {
-    if (creatMemPool(&kv_memPool, 20480) != 0) {
+    if (creatMemPool(&kv_memPool) != 0) {
       LOG_ERROR("Memory pool initialization failed: %s", strerror(errno));
       return -1;
     }
