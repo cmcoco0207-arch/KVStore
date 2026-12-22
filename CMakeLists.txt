@@ -22,6 +22,7 @@ find_package(Threads REQUIRED)
 
 
 # 引入子项目目录
+add_subdirectory(sync_rdma)
 add_subdirectory(server_app)
 add_subdirectory(sync_app)
 add_subdirectory(test_tool)
