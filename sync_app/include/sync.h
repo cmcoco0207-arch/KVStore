@@ -1,28 +1,18 @@
-#include "../include/syncCommand.h"
-#include <stdatomic.h>
-#include <stdlib.h>
-#include <sys/resource.h>
-#include <unistd.h>
+#pragma once
 
-typedef struct SyncCMD {
-  __u8 opr;
-  size_t keyLen;
-  size_t valueLen;
-  int targetDevId[SyncSlaveDevSize];
-  char *key;
-  char *value;
-} SyncCMD;
+#include <netinet/in.h>
+#include <signal.h>
+#include <stddef.h>
 
-typedef struct SyncCMDQueue {
-  size_t capacity;
-  size_t mask;
-  SyncCMD *buffer;
+#define SYNC_OK        0
+#define SYNC_ARGUMENT  1
+#define SYNC_UDS       2
+#define SYNC_BPF       3
+#define SYNC_CAPTURE   4
+#define SYNC_MEMORY    5
+#define SYNC_THREAD    6
+#define SYNC_CONNECT   7
+#define SYNC_STREAM    8
+#define SYNC_REPLY     9
 
-  _Alignas(64) _Atomic size_t tail;
-  _Alignas(64) _Atomic size_t head;
-} SyncCMDQueue;
-
-int initSync(atomic_bool *exitFlag, const char *udsPath, int (*queryFun)(SyncSlaveDev *), int (*updateFun)(SyncSlaveDev *));
-void destroySync();
-
-int handleEventCB(void *ctx, void *data, size_t size);
+int runSync(int udsFd, const char *path, struct sockaddr_in replica, const char *session, volatile sig_atomic_t *interrupted);

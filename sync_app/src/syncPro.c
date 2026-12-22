@@ -1,90 +1,49 @@
-#include "../include/hookCmd.h"
-#include "../include/sync.h"
-#include "kvlog.h"
-#include <assert.h>
-#include <bits/types.h>
-#include <errno.h>
-#include <signal.h>
-#include <stdatomic.h>
-#include <stdbool.h>
+#define _GNU_SOURCE
+#include "sync.h"
+#include <arpa/inet.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
-volatile sig_atomic_t g_syncAppExit = 0;
-atomic_bool g_monitorExit = false; // 线程使用
-
-static void exitSignalHandler(int signalValue) {
-  (void)signalValue;
-  g_syncAppExit = 1;
+static volatile sig_atomic_t interrupted;
+static void stop(int sig) {
+  (void)sig;
+  interrupted = 1;
 }
 
 int main(int argc, char **argv) {
-  if (argc != 5 && argc != 6) {
-    fprintf(stderr, "Error params\n");
-    return -1;
+  struct sockaddr_un local = {.sun_family = AF_UNIX};
+  struct sockaddr_in remote = {.sin_family = AF_INET};
+  if ((argc != 4 && argc != 5) || !argv[1][0] || strlen(argv[1]) >= sizeof(local.sun_path) ||
+      inet_pton(AF_INET, argv[2], &remote.sin_addr) != 1 ||
+      !argv[3][0] || strspn(argv[3], "0123456789") != strlen(argv[3])) {
+    fprintf(stderr, "Usage: %s UDS_PATH REPLICA_IPV4 PORT\n", argv[0]);
+    return SYNC_ARGUMENT;
   }
+  long port = strtol(argv[3], NULL, 10);
+  if (port < 1 || port > UINT16_MAX)
+    return SYNC_ARGUMENT;
+  remote.sin_port = htons(port);
+  strcpy(local.sun_path, argv[1]);
 
-  const char *serverPath = argv[1];
-  pid_t serverPid = atoi(argv[2]);
-  const char *udsPath = argv[3];
-  const char *pingMapPath = argv[4];
-  unsigned port = 0;
-  const char *portText = strstr(udsPath, "/kvs_");
-  if (portText != NULL) {
-    unsigned long parsed = strtoul(portText + 5, NULL, 10);
-    if (parsed <= 65535)
-      port = (unsigned)parsed;
-  }
-  int consoleOutput = argc == 5 || strcmp(argv[5], "console") == 0;
-  if (kvsLogInit("kvstore_sync", port, consoleOutput) != 0) {
-    fprintf(stderr, "Cannot open sync log file: %s\n", strerror(errno));
-    return -1;
-  }
-
-  // 日志初始化后再注册退出信号，启动错误也经过统一日志入口。
-  struct sigaction action = {};
-  action.sa_handler = exitSignalHandler;
+  struct sigaction action = {.sa_handler = stop};
   sigemptyset(&action.sa_mask);
-  if (sigaction(SIGTERM, &action, NULL) != 0
-      || sigaction(SIGINT, &action, NULL) != 0) {
-    LOG_ERROR("Register exit signal failed: %s", strerror(errno));
-    return -1;
+  if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL))
+    return SYNC_THREAD;
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    perror("connect UDS");
+    if (fd >= 0)
+      close(fd);
+    return SYNC_UDS;
   }
-  LOG_INFO("sync app starting server_pid=%ld", (long)serverPid);
-
-  LOG_INFO("KVStore_Path: %s", serverPath);
-  LOG_INFO("KVStore_Pid: %d", serverPid);
-  LOG_INFO("USD_PATH: %s", udsPath);
-  LOG_INFO("PING MAP Path: %s", pingMapPath);
-
-  // int dbg = 1;
-  // int count = 0;
-  // while (dbg) {
-  //   sleep(1);
-  //   count++;
-  //   if (count > 15)
-  //     break;
-  // }
-
-  if (initBPF(serverPath, serverPid, pingMapPath, handleEventCB) != 0) {
-    LOG_ERROR("BPF initialization failed server_pid=%ld", (long)serverPid);
-    return -1;
-  }
-
-  if (initSync(&g_monitorExit, udsPath, queyEnableDev, updateDevState) != 0) {
-    LOG_ERROR("sync initialization failed server_pid=%ld", (long)serverPid);
-    destroyBPF();
-    return -1;
-  }
-  LOG_INFO("sync app ready server_pid=%ld", (long)serverPid);
-
-  doBPFRingPoll(&g_syncAppExit, &g_monitorExit);
-
-  atomic_store_explicit(&g_monitorExit, true, memory_order_release);
-  destroySync();
-  destroyBPF();
-
-  LOG_INFO("sync app exit server_pid=%ld", (long)serverPid);
-  return 0;
+  int rc = runSync(fd, local.sun_path, remote, argc == 5 ? argv[4] : NULL, &interrupted);
+  close(fd);
+  if (rc)
+    fprintf(stderr, "kvstore_sync %s:%ld failed (exit %d)\n", argv[2], port, rc);
+  return rc;
 }

@@ -8,8 +8,8 @@ find_library(ELF_LIB elf REQUIRED)
 set(INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 set(SOURCES src/syncPro.c
-            ${CMAKE_SOURCE_DIR}/common/kvlog.c
-            ${CMAKE_SOURCE_DIR}/third_party/logc/log.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/../common/kvlog.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/logc/log.c
             src/hookCmd.c
             src/sync.c
             src/syncQueue.c
@@ -24,7 +24,7 @@ target_compile_options(kvstore_sync PRIVATE
 )
 
 target_include_directories(kvstore_sync PRIVATE ${INCLUDE_DIRS}
-    ${CMAKE_SOURCE_DIR}/common)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../common)
 
 target_link_libraries(kvstore_sync PRIVATE Threads::Threads ${BPF_LIB} ${ELF_LIB})
 
