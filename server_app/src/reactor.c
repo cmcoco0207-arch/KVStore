@@ -100,7 +100,7 @@ int set_event(int fd, int event, int flag) {
 
 int event_register(int fd, int event) {
 
-  if (fd < 0)
+  if (fd < 0 || fd >= CONNECTION_SIZE)
     return -1;
 
   conn_list[fd].fd = fd;
@@ -114,8 +114,11 @@ int event_register(int fd, int event) {
   // conn_list[fd].wBuffer = kvs_malloc(sizeof(RWBuffer));
   // memset(conn_list[fd].wBuffer, 0, sizeof(RWBuffer));
 
-  set_event(fd, event, 1);
-  return 0;
+  return set_event(fd, event, 1);
+}
+
+int reactor_adopt_connection(int fd) {
+  return event_register(fd, EPOLLIN);
 }
 
 // listenfd(sockfd) --> EPOLLIN --> accept_cb

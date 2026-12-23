@@ -111,6 +111,10 @@ static void taskRun(void *arg) {
   delTask(task, 1);
 }
 
+int ntyco_adopt_connection(int fd) {
+  return createTask(fd, taskRun);
+}
+
 static int acceptUDS(int fd) {
   // UDS 需要单独处理，nty_accept会持续重试
   struct pollfd fds = {.fd = fd, .events = POLLIN | POLLERR | POLLHUP};

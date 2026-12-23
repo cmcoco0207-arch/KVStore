@@ -19,10 +19,9 @@
 #define CLOSEAOFCMD "CLOSEAOF"
 #define REPLICAOFCMD "REPLICAOF"
 #define PSYNCRDBCMD "PSYNCRDB"
-#define PSYNOFFSETCMD "PSYNOFFSET"
+#define PSYNSTREAMCMD "PSYNSTREAM"
 #define PSYNHANDSHAKECMD "PSYNHANDSHAKE"
 #define PSYNREPLYHANDSHAKECMD "PSYNREPLYHANDSHAKE"
-#define PSYNDISCONNECTCMD "PSYNDISCONNECT"
 
 #define COMMAND_LIST(X)                                                                               \
   X(eCmdSet, SETCMD)             /*SET <Key> <Value>*/                                                \
@@ -38,10 +37,9 @@
   X(eCmdCloseAOF, CLOSEAOFCMD)   /*CLOSEAOF*/                                                         \
   /*主从同步相关命令*/                                                                                \
   X(eCmdReplicaOf, REPLICAOFCMD)                   /* REPLICAOF <主机IP> <主机端口> 切换至从机模式 */ \
-  X(eCmdPSync, PSYNCRDBCMD)                        /* PSYNCRDB <从机Handle> 全量同步命令 */           \
-  X(eCmdPSyncOffset, PSYNOFFSETCMD)                /* PSYNOFFSET <从机Handle> 增量同步偏移量命令 */   \
+  X(eCmdPSync, PSYNCRDBCMD)                        /* PSYNCRDB <handle> <RDMA端口> */           \
+  X(eCmdSyncStream, PSYNSTREAMCMD)                 /* PSYNSTREAM <masterPort/handle> */                \
   X(eCmdSyncHandshake, PSYNHANDSHAKECMD)           /* PSYNHANDSHAKE <从机端口> 从机请求主机并握手 */  \
-  X(eCmdPSyncDisconnect, PSYNDISCONNECTCMD)        /* PSYNDISCONNECT <从机Handle> 从机断联握手 */      \
   X(eCmdSyncReplyHandshake, PSYNREPLYHANDSHAKECMD) /* PSYNREPLYHANDSHAKE <从机Handle> 主机回复握手 */
 
 typedef enum CommandType {

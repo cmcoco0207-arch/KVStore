@@ -55,3 +55,5 @@ int kvs_array_exist(kvs_array_t *inst, CharP*key);
 
 
 
+
+int reactor_adopt_connection(int fd);

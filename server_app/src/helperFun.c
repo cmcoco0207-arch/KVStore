@@ -1,3 +1,5 @@
+#define _GNU_SOURCE
+#include <spawn.h>
 #include "kvlog.h"
 #include "../include/helperFun.h"
 #include "base.h"
@@ -9,7 +11,6 @@
 #include <limits.h>
 #include <netinet/in.h>
 #include <poll.h>
-#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -21,9 +22,9 @@
 size_t sendAll(int fd, const char *buffer, size_t length) {
   size_t totalSent = 0;
   while (totalSent < length) {
-    ssize_t sent = send(fd, buffer + totalSent, length - totalSent, 0);
+    ssize_t sent = send(fd, buffer + totalSent, length - totalSent, MSG_NOSIGNAL);
     if (sent == -1) {
-      if (errno == EWOULDBLOCK || errno == EAGAIN)
+      if (errno == EINTR || errno == EWOULDBLOCK || errno == EAGAIN)
         continue;
       LOG_ERROR("Send error: %s", strerror(errno));
       return -1;
@@ -47,7 +48,7 @@ ssize_t recvAll(int fd, char *buffer, size_t len, unsigned timeoutMs) {
       totalRecv += r;
       elapsed = 0; // 收到数据，重置超时计数
     } else if (r == 0) {
-      // 对端关闭连接，RDB/copyBuffer 不完整
+      // 对端关闭连接，RDB 不完整
       LOG_ERROR("recvAll: connection closed, expected %zu bytes, got %zu", len, totalRecv);
       return -1;
     } else {
@@ -467,77 +468,6 @@ void printConfiguration(const char *configFile, const Configuration *config,
 
 #define COPY_BUFFER_INIT_CAP 16
 
-void copyBufferInit(CopyBuffer *cb) {
-  if (cb == NULL)
-    return;
-  cb->items = NULL;
-  cb->count = 0;
-  cb->capacity = 0;
-  cb->bytes = 0;
-}
-
-int copyBufferAppend(CopyBuffer *cb, const char *data, size_t len) {
-  if (cb == NULL || data == NULL)
-    return -1;
-
-  // 容量不足时按翻倍扩容（kvs_malloc 无 realloc，手动搬迁）
-  if (cb->count == cb->capacity) {
-    size_t newCap = cb->capacity == 0 ? COPY_BUFFER_INIT_CAP : cb->capacity * 2;
-    CharP *newItems = (CharP *)kvs_malloc(sizeof(CharP) * newCap);
-    if (newItems == NULL)
-      return -1;
-    if (cb->items != NULL) {
-      memcpy(newItems, cb->items, sizeof(CharP) * cb->count);
-      kvs_free(cb->items);
-    }
-    cb->items = newItems;
-    cb->capacity = newCap;
-  }
-
-  // 拷贝写操作内容，缓冲区自持有
-  CharP *item = cb->items + cb->count;
-  item->buffer = (char *)kvs_malloc(len);
-  if (item->buffer == NULL)
-    return -1;
-  memcpy(item->buffer, data, len);
-  item->length = len;
-
-  cb->count++;
-  cb->bytes += len;
-  return 0;
-}
-
-void copyBufferClear(CopyBuffer *cb) {
-  if (cb == NULL)
-    return;
-  for (size_t i = 0; i < cb->count; i++) {
-    destroyChar(cb->items + i);
-  }
-  cb->count = 0;
-  cb->bytes = 0;
-}
-
-void copyBufferDestroy(CopyBuffer *cb) {
-  if (cb == NULL)
-    return;
-  copyBufferClear(cb);
-  if (cb->items != NULL) {
-    kvs_free(cb->items);
-    cb->items = NULL;
-  }
-  cb->capacity = 0;
-}
-
-size_t copyBufferCount(const CopyBuffer *cb) {
-  return cb == NULL ? 0 : cb->count;
-}
-
-const CharP *copyBufferAt(const CopyBuffer *cb, size_t index) {
-  if (cb == NULL || index >= cb->count)
-    return NULL;
-  return cb->items + index;
-}
-
 // int 转字符串，写入调用方提供的 buf，返回 buf（参数非法返回 NULL）
 char *intToStr(int value, char *buf, size_t bufLen) {
   if (buf == NULL || bufLen == 0)
@@ -546,112 +476,29 @@ char *intToStr(int value, char *buf, size_t bufLen) {
   return buf;
 }
 
-int startSyncAppProcess(Configuration *config, int *appPid) {
-
-  if (config == NULL || appPid == NULL)
+// 启动主服务同目录的进程，且限制子程序只继承标准输入输出。
+pid_t startAppAndDisableFD(char *const argv[]) {
+  char path[PATH_MAX];
+  ssize_t n = readlink("/proc/self/exe", path, sizeof(path)-1);
+  if (n <= 0 || n >= (ssize_t)sizeof(path)-1)
     return -1;
-
-  if (_config.grade != eMaster)
-    return -1; // 只接受从机启动同步进程
-
-  // 获取自身运行路径
-  char path[256] = {};
-  ssize_t len = readlink("/proc/self/exe", path, sizeof(path) - 1);
-  if (len == -1) {
-    LOG_ERROR("readlink: %s", strerror(errno));
+  path[n] = 0;
+  char *name = strrchr(path, '/') + 1;
+  if (strlen(argv[0]) >= sizeof(path) - (size_t)(name-path))
     return -1;
-  }
-  path[len] = '\0';
-
-  // dirname 可能直接修改传入的字符串，因此只能处理局部副本。
-  char appDir[256] = {};
-  memcpy(appDir, path, (size_t)len + 1);
-
-  char syncAppPath[256] = {};
-  int pathLen = snprintf(syncAppPath, sizeof(syncAppPath),
-                         "%s/kvstore_sync", dirname(appDir));
-  if (pathLen < 0 || (size_t)pathLen >= sizeof(syncAppPath)) {
-    LOG_ERROR("sync_app path is too long");
+  strcpy(name, argv[0]);
+  posix_spawn_file_actions_t actions;
+  if (posix_spawn_file_actions_init(&actions))
+    return -1;
+  int rc = posix_spawn_file_actions_addclosefrom_np(&actions, 3);
+  pid_t pid = -1;
+  extern char **environ;
+  if (!rc)
+    rc = posix_spawn(&pid, path, &actions, NULL, argv, environ);
+  posix_spawn_file_actions_destroy(&actions);
+  if (rc) {
+    LOG_ERROR("spawn %s failed: %s", path, strerror(rc));
     return -1;
   }
-
-  char serverPid[32] = {};
-  snprintf(serverPid, sizeof(serverPid), "%d", getpid());
-  *appPid = fork();
-
-  if (*appPid == 0) {
-    // 启动同步进程
-    execl(syncAppPath, "kvstore_sync",
-          path,
-          serverPid,
-          _config.udsPath,
-          _config.pinMapPath,
-          _config.consoleOutput ? "console" : "file",
-          NULL);
-    // execl 失败
-    LOG_ERROR("Failed to exec sync_app: %s", strerror(errno));
-    exit(1);
-  } else if (*appPid > 0) {
-    LOG_INFO("sync_app started, pid=%d", *appPid);
-  } else {
-    LOG_ERROR("fork fail");
-    *appPid = -1;
-    return -1;
-  }
-
-  return 0;
-}
-void cleaupSyncAppProcess(int appPid) {
-  if (appPid <= 0)
-    return;
-
-  int status;
-  pid_t result;
-  // SIGCHLD 处理函数可能已经回收了同步进程。
-  for (int attempt = 0; attempt <= 10; attempt++) {
-    do {
-      result = waitpid(appPid, &status, WNOHANG);
-    } while (result < 0 && errno == EINTR);
-
-    if (result > 0 || (result < 0 && errno == ECHILD)) {
-      LOG_INFO("sync_app exited, pid=%d", appPid);
-      return;
-    }
-    if (result < 0) {
-      LOG_ERROR("waitpid for sync_app pid=%d failed: %s", appPid, strerror(errno));
-      return;
-    }
-    if (attempt == 10)
-      break;
-    if (attempt == 0) {
-      LOG_INFO("Kill sync app (pid=%d)...", appPid);
-      if (kill(appPid, SIGTERM) != 0 && errno != ESRCH) {
-        LOG_ERROR("SIGTERM for sync_app pid=%d failed: %s", appPid, strerror(errno));
-        return;
-      }
-    }
-    usleep(100 * 1000);
-  }
-
-  if (kill(appPid, SIGKILL) != 0 && errno != ESRCH) {
-    LOG_ERROR("SIGKILL for sync_app pid=%d failed: %s", appPid, strerror(errno));
-    return;
-  }
-  do {
-    result = waitpid(appPid, &status, 0);
-  } while (result < 0 && errno == EINTR);
-  if (result < 0 && errno != ECHILD)
-    LOG_ERROR("waitpid for sync_app pid=%d failed: %s", appPid, strerror(errno));
-}
-int existProcess(int appPid) {
-  if (kill(appPid, 0) == 0)
-    return 1;
-
-  if (errno == EPERM)
-    return 1; // 进程存在，但当前用户没有权限发送信号
-
-  if (errno == ESRCH)
-    return 0; // 进程不存在
-
-  return -1;
+  return pid;
 }

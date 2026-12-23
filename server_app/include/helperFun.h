@@ -31,26 +31,8 @@ int initConfig(Configuration *config, const char *configFile,
 void printConfiguration(const char *configFile, const Configuration *config,
                        int jemallocActive);
 
-// CopyBuffer：发送RDB期间暂存写操作的动态数组
-void copyBufferInit(CopyBuffer *cb);
-// 追加一条写操作（内部拷贝一份 data，调用方内存可自行释放）
-int copyBufferAppend(CopyBuffer *cb, const char *data, size_t len);
-// 清空所有写操作（释放元素内容，保留数组容量以便复用）
-void copyBufferClear(CopyBuffer *cb);
-// 销毁缓冲区（释放所有内容与数组本身）
-void copyBufferDestroy(CopyBuffer *cb);
-// 当前暂存的写操作条数
-size_t copyBufferCount(const CopyBuffer *cb);
-// 取第 index 条写操作，越界返回 NULL
-const CharP *copyBufferAt(const CopyBuffer *cb, size_t index);
-
 // int 转字符串，写入调用方提供的 buf（建议长度 >= 12），返回 buf
 char *intToStr(int value, char *buf, size_t bufLen);
 
-//启动同步进程
-int startSyncAppProcess(Configuration* config, int * appPid);
-//清理同步进程
-void cleaupSyncAppProcess(int appPid);
-
-//判断进程是否存在
-int existProcess(int appPid);
+//启动子进程并禁止继承的FD（只保留3之前的fd）
+pid_t startAppAndDisableFD(char *const argv[]);

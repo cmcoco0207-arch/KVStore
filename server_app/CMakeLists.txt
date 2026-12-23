@@ -35,8 +35,7 @@ set(SOURCES src/aof.c
 			src/resp.c
 			src/serialize.c
 			src/syncTool.c
-			src/helperFun.c
-			src/rdma.c)
+			src/helperFun.c)
 
 add_executable(kvstore_server ${SOURCES})
 add_dependencies(kvstore_server ntyco_core)
@@ -48,14 +47,12 @@ target_compile_options(kvstore_server PRIVATE
     $<$<CONFIG:Release>:-O2>
 )
 
-target_include_directories(kvstore_server PRIVATE ${INCLUDE_DIRS}
+target_include_directories(kvstore_server PRIVATE ${INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}/../sync_rdma
     ${CMAKE_SOURCE_DIR}/common)
 
 target_link_libraries(kvstore_server PRIVATE
     Threads::Threads
     "${NTYCO_CORE}"
     dl
-	rdmacm
-	ibverbs
     ${URING_LIB}
 )

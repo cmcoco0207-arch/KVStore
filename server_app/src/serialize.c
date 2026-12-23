@@ -36,10 +36,6 @@ int serializeArrayOut(char* fileName, SerializeBufferInfor* bufferInfor)
 		return -1;
 	}
 	uint count = bufferInfor->count;
-	if (count == 0)
-	{
-		return -2;
-	}
 	FILE* fileP = fopen(fileName, "wb");
 	if (fileP == NULL)
 	{
@@ -70,8 +66,9 @@ int serializeArrayOut(char* fileName, SerializeBufferInfor* bufferInfor)
 		fwrite(&valueP->length, sizeof(size_t), 1, fileP);
 		fwrite(valueP->buffer, valueP->length, 1, fileP);
 	}
-	fclose(fileP);
-
+	int failed = ferror(fileP);
+	if (fclose(fileP) != 0 || failed)
+		return -3;
 	return 0;
 }
 

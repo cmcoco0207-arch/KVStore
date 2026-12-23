@@ -41,24 +41,6 @@ typedef struct CharP {
   size_t length;
 } CharP;
 
-typedef struct CopyBuffer {
-  // 发送RDB期间暂存的写操作（动态数组，每个元素是一条序列化后的写命令）
-  CharP *items;    // 写操作数组
-  size_t count;    // 当前元素个数
-  size_t capacity; // 数组容量
-  size_t bytes;    // 已缓存的命令字节数
-} CopyBuffer;
-
-typedef struct SlaveDev {
-  int devId;
-  short port;
-  int ip;
-
-  int state; // 同步状态 0：没有进行同步 1：已进行RDB尚未同步增量数据 2：已完成增量数据同步
-  int syncFd; // 握手所在的全量同步连接，仅主进程使用
-  CopyBuffer copyBuffer;
-} SlaveDev;
-
 typedef struct Configuration // 配置信息
 {
   short startPort;
@@ -78,7 +60,6 @@ typedef struct Configuration // 配置信息
   short mainPort;      // 主服务器端口
   char udsPath[64];    // uds路径
   int udsServerFd;    //uds server
-  char pinMapPath[64]; // pinmap 路径
 } Configuration;
 
 enum EngineError {

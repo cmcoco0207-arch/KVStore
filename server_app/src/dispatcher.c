@@ -108,6 +108,7 @@ int respToCMD(Resp *resp, ProtocolCMD *cmd) {
     cmd->key = (arg.args + 1)->buffer;
     cmd->keyLen = (arg.args + 1)->length;
     break;
+  case eCmdPSync:
   case eCmdReplicaOf: {
     if (arg.size != 3) {
       kvs_free(arg.args);
@@ -142,9 +143,7 @@ int respToCMD(Resp *resp, ProtocolCMD *cmd) {
     cmd->key = (arg.args + 1)->buffer;
     cmd->keyLen = (arg.args + 1)->length;
   } break;
-  case eCmdPSync:
-  case eCmdPSyncDisconnect:
-  case eCmdPSyncOffset: {
+  case eCmdSyncStream: {
     if (arg.size != 2) {
       kvs_free(arg.args);
       arg.args = NULL;
