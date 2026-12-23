@@ -515,7 +515,7 @@ static int openStream(void) {
 static void *sender(void *arg) {
   BufferQueue frames = {};
   int rc = connectReplica(arg);
-  if (!rc && streamSession)
+  if (!rc)
     rc = openStream();
   if (!rc) {
     if (syncQueueInit(&frames, SendBatchSize))
