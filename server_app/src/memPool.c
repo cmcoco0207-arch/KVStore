@@ -1,5 +1,6 @@
 #include "../include/memPool.h"
 #include <assert.h>
+#include <malloc.h>
 #include <sched.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -16,8 +17,11 @@ static const size_t classSizes[MEM_CLASS_COUNT] = {
 
 /* 头部本身按 max_align_t 对齐，返回给调用方的地址也保持 malloc 对齐。 */
 typedef struct PoolHeader {
-  _Alignas(max_align_t) MemBlock *owner; // NULL 表示由 malloc 分配
-  struct PoolHeader *next;
+  _Alignas(max_align_t) MemBlock *owner; // NULL 表示独立的匿名映射
+  union {
+    struct PoolHeader *next; // 池内空闲槽位
+    size_t mappingLength;    // 独立映射的长度，包含本头部
+  };
 } PoolHeader;
 
 struct MemBlock {
@@ -99,15 +103,15 @@ int creatMemPool(MemPool *memPool) {
     const size_t header = offsetof(MemBlock, slots); // 除去头部描述的偏移量
     const size_t stride = slotSize(i);
     size_t count = (MAX_BLOCK_BYTES - header) / stride;
-    memPool->mappingBytes[i] = header + count * stride;
+    memPool->blockBytes[i] = header + count * stride;
   }
   return 0;
 }
 
-static void destroyBlocks(MemBlock *block, size_t length) {
+static void destroyBlocks(MemBlock *block) {
   while (block != NULL) {
     MemBlock *next = block->next;
-    munmap(block, length);
+    free(block);
     block = next;
   }
 }
@@ -117,12 +121,13 @@ void destroyMemPool(MemPool *memPool) {
     return;
   for (uint i = 0; i < MEM_CLASS_COUNT; i++) {
     lockMemClass(memPool, i);
-    destroyBlocks(memPool->befree[i], memPool->mappingBytes[i]);
-    destroyBlocks(memPool->full[i], memPool->mappingBytes[i]);
+    destroyBlocks(memPool->befree[i]);
+    destroyBlocks(memPool->full[i]);
     memPool->befree[i] = NULL;
     memPool->full[i] = NULL;
     unlockMemClass(memPool, i);
   }
+  malloc_trim(0);
 }
 
 void *mallocFromMemPool(MemPool *memPool, size_t size) {
@@ -130,10 +135,15 @@ void *mallocFromMemPool(MemPool *memPool, size_t size) {
     return NULL;
 
   if (size > classSizes[MEM_CLASS_COUNT - 1]) {
-    PoolHeader *slot = malloc(sizeof(PoolHeader) + size);
-    if (slot == NULL)
+    if (size > SIZE_MAX - sizeof(PoolHeader))
+      return NULL;
+    size_t length = sizeof(PoolHeader) + size;
+    PoolHeader *slot = mmap(NULL, length, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (slot == MAP_FAILED)
       return NULL;
     slot->owner = NULL;
+    slot->mappingLength = length;
     return slot + 1;
   }
 
@@ -144,14 +154,15 @@ void *mallocFromMemPool(MemPool *memPool, size_t size) {
   lockMemClass(memPool, index);
   MemBlock *block = memPool->befree[index];
   if (!block) {
-    size_t length = memPool->mappingBytes[index];
-    block = mmap(NULL, length, PROT_READ | PROT_WRITE,
-                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (block == MAP_FAILED) {
+    size_t length = memPool->blockBytes[index];
+    block = malloc(length);
+    if (block == NULL) {
       unlockMemClass(memPool, index);
       return NULL;
     }
     block->classIndex = index;
+    block->freeHead = NULL;
+    block->used = 0;
     block->capacity = (length - offsetof(MemBlock, slots)) / slotSize(index);
     linkBlock(&memPool->befree[index], block);
   }
@@ -179,7 +190,7 @@ void freeFromMemPool(MemPool *memPool, void *p) {
   PoolHeader *slot = (PoolHeader *)p - 1;
   MemBlock *block = slot->owner;
   if (block == NULL) {
-    free(slot);
+    munmap(slot, slot->mappingLength);
     return;
   }
 
@@ -192,15 +203,12 @@ void freeFromMemPool(MemPool *memPool, void *p) {
   }
   if (--block->used == 0) {
     unlinkBlock(&memPool->befree[index], block);
-    // 与 fork 前的档位锁同步，避免子进程继承已摘链但尚未解除的映射。
-    if (munmap(block, memPool->mappingBytes[index]) != 0) {
-      // 解除失败时整块仍可用，下一次从首槽重新分配。
-      block->freeHead = NULL;
-      linkBlock(&memPool->befree[index], block);
-    }
-  } else {
-    slot->next = block->freeHead;
-    block->freeHead = slot;
+    free(block);
+    unlockMemClass(memPool, index);
+    malloc_trim(0);
+    return;
   }
+  slot->next = block->freeHead;
+  block->freeHead = slot;
   unlockMemClass(memPool, index);
 }

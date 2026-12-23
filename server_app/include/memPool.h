@@ -12,7 +12,7 @@ typedef struct MemPool
 	atomic_bool memLock[MEM_CLASS_COUNT]; // 锁
 	MemBlock* befree[MEM_CLASS_COUNT]; //有空位的大块
 	MemBlock* full[MEM_CLASS_COUNT];      // 已用满的大块
-	size_t mappingBytes[MEM_CLASS_COUNT]; // 每块的大小
+	size_t blockBytes[MEM_CLASS_COUNT]; // 每块的大小
 }MemPool;
 
 int creatMemPool(MemPool* memPool);
