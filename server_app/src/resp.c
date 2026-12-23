@@ -1,5 +1,6 @@
 #include "../include/resp.h"
 #include <stdint.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +41,8 @@ static char *intToChar(size_t value) {
   if (len < 0)
     return NULL;
   char *str = (char *)_malloc((size_t)len + 1);
+  if (!str)
+    return NULL;
   snprintf(str, len + 1, "%zu", value);
   return str;
 }
@@ -72,12 +75,34 @@ static int decodeEString(StringData *data, char **msg, size_t *msgLen) {
   return 0;
 }
 
+// RESP 长度字段以 CRLF 结束；输入可能是未以 NUL 结尾的 mmap。
+static int parseRespLength(const char *digits, size_t count, int *length) {
+  if (count == 2 && digits[0] == '-' && digits[1] == '1') {
+    *length = -1;
+    return 0;
+  }
+  if (!count)
+    return -2;
+  int value = 0;
+  for (size_t i = 0; i < count; ++i) {
+    int digit = digits[i] - '0';
+    if (digit < 0 || digit > 9 || value > (INT_MAX - digit) / 10)
+      return -2;
+    value = value * 10 + digit;
+  }
+  *length = value;
+  return 0;
+}
+
 static int encodeBulkString(BulkStringData *data, char **msg, size_t *msgLen,
                             size_t *usedLen) {
   size_t pos = findCRLF(*msg, *msgLen);
   if (pos == NPOS)
     return -1;
-  data->dataLen = atoi(*msg);
+  int length;
+  if (parseRespLength(*msg, pos, &length))
+    return -2;
+  data->dataLen = (size_t)length;
   *msg += pos + 2;
   *msgLen -= pos + 2;
   if (data->dataLen == NPOS) {
@@ -105,11 +130,17 @@ static int encodeBulkString(BulkStringData *data, char **msg, size_t *msgLen,
 }
 static int decodeBulkString(BulkStringData *data, char **msg, size_t *msgLen) {
   char *sizeStr = intToChar(data->dataLen);
+  if (!sizeStr)
+    return -1;
   size_t sizeStrLen = strlen(sizeStr);
 
   if (data->dataLen == NPOS) {
     *msgLen = sizeStrLen + 3;
     char *buffer = (char *)_malloc(*msgLen);
+    if (!buffer) {
+      _free(sizeStr);
+      return -1;
+    }
     memset(buffer, 0, *msgLen);
     *msg = buffer;
     *buffer = eBulkString;
@@ -123,6 +154,10 @@ static int decodeBulkString(BulkStringData *data, char **msg, size_t *msgLen) {
   } else {
     *msgLen = data->dataLen + 5 + sizeStrLen;
     char *buffer = (char *)_malloc(*msgLen);
+    if (!buffer) {
+      _free(sizeStr);
+      return -1;
+    }
     memset(buffer, 0, *msgLen);
     *msg = buffer;
 
@@ -239,7 +274,9 @@ static int encodeArray(ArrayData *data, char **msg, size_t *msgLen,
   size_t pos = findCRLF(*msg, *msgLen);
   if (pos == NPOS)
     return -1;
-  int elemCount = atoi(*msg);
+  int elemCount;
+  if (parseRespLength(*msg, pos, &elemCount))
+    return -2;
   *msg += pos + 2;
   *msgLen -= pos + 2;
   *usedLen += pos + 2;
@@ -250,8 +287,12 @@ static int encodeArray(ArrayData *data, char **msg, size_t *msgLen,
     return 0;
   }
 
+  if ((size_t)elemCount > *msgLen / 3)
+    return -1;
   data->count = elemCount;
   data->contents = _malloc(sizeof(Resp) * elemCount);
+  if (elemCount && !data->contents)
+    return -1;
   int res = 0;
   for (int i = 0; i < elemCount; i++) {
     if (*msgLen <= sizeof(uint8_t)) {
@@ -298,11 +339,17 @@ static int encodeArray(ArrayData *data, char **msg, size_t *msgLen,
 
 static int decodeArray(ArrayData *data, char **msg, size_t *msgLen) {
   char *arraySizeStr = intToChar(data->count);
+  if (!arraySizeStr)
+    return -1;
   size_t sizeStrLen = strlen(arraySizeStr);
 
   size_t arrayHeaderLen = sizeStrLen + 3;
 
   char *arrayBuffer = (char *)_malloc(arrayHeaderLen);
+  if (!arrayBuffer) {
+    _free(arraySizeStr);
+    return -1;
+  }
   memset(arrayBuffer, 0, arrayHeaderLen);
 
   char *p = arrayBuffer;
@@ -343,10 +390,17 @@ static int decodeArray(ArrayData *data, char **msg, size_t *msgLen) {
       return -1;
     } break;
     }
-    if (res != 0)
+    if (res != 0) {
+      _free(arrayBuffer);
       return -1;
+    }
 
     char *tempBuffer = (char *)_malloc(exitLen + bufferLen);
+    if (!tempBuffer) {
+      _free(arrayBuffer);
+      _free(dataBuffer);
+      return -1;
+    }
     memset(tempBuffer, 0, exitLen + bufferLen);
 
     memcpy(tempBuffer, arrayBuffer, exitLen);
@@ -360,6 +414,68 @@ static int decodeArray(ArrayData *data, char **msg, size_t *msgLen) {
   *msgLen = exitLen;
   return 0;
 }
+
+static size_t decimalDigits(size_t value) {
+  size_t digits = 1;
+  while (value >= 10) {
+    value /= 10;
+    ++digits;
+  }
+  return digits;
+}
+
+static char *writeLengthHeader(char *out, char prefix, size_t value) {
+  char digits[sizeof(size_t) * CHAR_BIT];
+  char *end = digits + sizeof(digits);
+  char *first = end;
+  do {
+    *--first = (char)('0' + value % 10);
+    value /= 10;
+  } while (value);
+
+  *out++ = prefix;
+  size_t len = (size_t)(end - first);
+  memcpy(out, first, len);
+  out += len;
+  *out++ = '\r';
+  *out++ = '\n';
+  return out;
+}
+
+static int serializeArray(ArrayData *array, char **msg, size_t *msgLen) {
+  size_t total = 1 + decimalDigits(array->count) + 2;  // *count\r\n
+  for (size_t i = 0; i < array->count; ++i) {
+    const Resp *arg = &array->contents[i];
+    if (arg->type != eBulkString || arg->data.binStrData.dataLen == NPOS)
+      return decodeArray(array, msg, msgLen);
+
+    size_t len = arg->data.binStrData.dataLen;
+    size_t overhead = 1 + decimalDigits(len) + 2 + 2;  // $len\r\n ... \r\n
+    if ((len && !arg->data.binStrData.data) || overhead > SIZE_MAX - total ||
+        len > SIZE_MAX - total - overhead)
+      return -1;
+    total += overhead + len;
+  }
+
+  char *buffer = _malloc(total);
+  if (!buffer)
+    return -1;
+  char *out = writeLengthHeader(buffer, '*', array->count);
+  for (size_t i = 0; i < array->count; ++i) {
+    const BulkStringData *bulk = &array->contents[i].data.binStrData;
+    out = writeLengthHeader(out, '$', bulk->dataLen);
+    if (bulk->dataLen) {
+      memcpy(out, bulk->data, bulk->dataLen);
+      out += bulk->dataLen;
+    }
+    *out++ = '\r';
+    *out++ = '\n';
+  }
+  *msg = buffer;
+  *msgLen = total;
+  return 0;
+}
+
 void setMallocOpr(MallocCB mallocCB, FreeCB freeCB) {
   g_mallocCB = mallocCB;
   g_freeCB = freeCB;
@@ -449,7 +565,7 @@ int serializeResp(Resp *resp, char **msg, size_t *msgLen) {
     return decodeBulkString(&resp->data.binStrData, msg, msgLen);
     break;
   case eArr:
-    return decodeArray(&resp->data.arrData, msg, msgLen);
+    return serializeArray(&resp->data.arrData, msg, msgLen);
     break;
   case eIntegers:
     return decodeIntegers(&resp->data.intData, msg, msgLen);

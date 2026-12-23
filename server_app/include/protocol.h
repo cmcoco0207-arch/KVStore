@@ -17,15 +17,3 @@ typedef struct ProtocolCMD {
   int valueLen;
   char *value;
 } ProtocolCMD;
-typedef struct Protocol {
-  int header;
-  short versions;
-  short cmdCount;
-  int cmdBinaryLen;
-  ProtocolCMD *pCmd;
-} Protocol;
-
-int serializeProtocolCMD(ProtocolCMD *cmd, char **msg, size_t *msgLen);
-
-// return used len
-int analysisProtocolCMD(char *msg, size_t msgLen, ProtocolCMD *cmd);

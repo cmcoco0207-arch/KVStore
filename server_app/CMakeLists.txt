@@ -28,7 +28,6 @@ set(SOURCES src/aof.c
 			src/kvSkiplist.c
 			src/kvstore.c
 			src/memPool.c
-			src/protocol.c
 			src/RBMap.c
 			src/reactor.c
 			src/coroutine.c

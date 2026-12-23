@@ -813,6 +813,22 @@ static int positiveNumber(const char *data, int length) {
   return num > 0 ? num : -1;
 }
 
+static int appendAofCommand(const ProtocolCMD *cmd) {
+  bool isSet = cmd->type == eCmdSet;
+  Resp args[] = {
+      {.type = eBulkString, .data.binStrData = {.data = isSet ? SETCMD : DELCMD, .dataLen = 3}},
+      {.type = eBulkString, .data.binStrData = {.data = cmd->key, .dataLen = cmd->keyLen}},
+      {.type = eBulkString, .data.binStrData = {.data = cmd->value, .dataLen = cmd->valueLen}},
+  };
+  Resp record = {.type = eArr, .data.arrData = {.contents = args, .count = isSet ? 3 : 2}};
+  AOFLog log = {};
+  if (serializeResp(&record, &log.buffer, &log.size) || appendLog(&g_aofTool, &log)) {
+    kvs_free(log.buffer);
+    return -1;
+  }
+  return 0;
+}
+
 static int doCMD(ProtocolCMD *cmd, CharP *reply) {
   CharP res = {};
 
@@ -822,14 +838,9 @@ static int doCMD(ProtocolCMD *cmd, CharP *reply) {
   switch (cmd->type) {
   case eCmdSet: {
     ret = kvModOpr(eCmdSet, &key, &value);
-    if (ret == 0 && _config.aofStatus == 1) {
-      AOFLog log = {};
-      if (serializeProtocolCMD(cmd, &log.buffer, &log.size) != 0 || appendLog(&g_aofTool, &log) != 0) {
-        free(log.buffer);
-        LOG_ERROR("AOF SET append failed key_len=%d value_len=%d",
-                  cmd->keyLen, cmd->valueLen);
-        ret = eOprError;
-      }
+    if (ret == 0 && _config.aofStatus == 1 && appendAofCommand(cmd) != 0) {
+      LOG_ERROR("AOF SET append failed key_len=%d value_len=%d", cmd->keyLen, cmd->valueLen);
+      ret = eOprError;
     }
   } break;
   case eCmdGet: {
@@ -843,13 +854,9 @@ static int doCMD(ProtocolCMD *cmd, CharP *reply) {
   } break;
   case eCmdDel: {
     ret = kvModOpr(eCmdDel, &key, NULL);
-    if (ret == 0 && _config.aofStatus == 1) {
-      AOFLog log = {};
-      if (serializeProtocolCMD(cmd, &log.buffer, &log.size) != 0 || appendLog(&g_aofTool, &log) != 0) {
-        free(log.buffer);
-        LOG_ERROR("AOF DEL append failed key_len=%d", cmd->keyLen);
-        ret = eOprError;
-      }
+    if (ret == 0 && _config.aofStatus == 1 && appendAofCommand(cmd) != 0) {
+      LOG_ERROR("AOF DEL append failed key_len=%d", cmd->keyLen);
+      ret = eOprError;
     }
   } break;
   case eCmdExist:
@@ -1158,6 +1165,37 @@ static int kvsEventCB(ProtocolCMD *cmd, Resp *reply) {
   return eNoError;
 }
 
+// 参数借用 mmap 中的字节，在调用方释放 record 之前应用。
+static int applyAofRecord(Resp *record) {
+  if (record->type != eArr)
+    return -1;
+  ArrayData *args = &record->data.arrData;
+  if (args->count != 2 && args->count != 3)
+    return -1;
+  for (size_t i = 0; i < args->count; ++i) {
+    Resp *arg = &args->contents[i];
+    if (arg->type != eBulkString || arg->data.binStrData.dataLen > INT_MAX)
+      return -1;
+  }
+  if (args->contents[0].data.binStrData.dataLen != 3)
+    return -1;
+
+  ProtocolCMD cmd = {};
+  if (respToCMD(record, &cmd))
+    return -1;
+  CharP key = {.buffer = cmd.key, .length = cmd.keyLen};
+  if (cmd.type == eCmdSet) {
+    CharP value = {.buffer = cmd.value, .length = cmd.valueLen};
+    return kvSet(&key, &value);
+  }
+  if (cmd.type == eCmdDel) {
+    int rc = kvDel(&key);
+    // 运行中开启 AOF 时，被删除的 key 可能早于本日志创建。
+    return (rc == -1 || rc == eNotExist) ? 0 : rc;
+  }
+  return -1;
+}
+
 static int init_kvengine(void) {
 
   if (_config.structure == eHash) {
@@ -1214,20 +1252,21 @@ static int init_kvengine(void) {
       loadSize = bufferInfor.count;
     } else {
       size_t pos = 0;
-      while (1) {
-        ProtocolCMD cmd = {};
-        int res = analysisProtocolCMD(mapData + pos, sb.st_size - pos, &cmd);
-        if (res <= 0)
-          break;
-        CharP key = {.buffer = cmd.key, .length = cmd.keyLen};
-        CharP value = {.buffer = cmd.value, .length = cmd.valueLen};
-        if (cmd.type == eCmdSet)
-          kvSet(&key, &value);
-        else if (cmd.type == eCmdDel)
-          kvDel(&key);
-        else
-          LOG_ERROR("Unknown type of command");
-        pos += res;
+      while (pos < (size_t)sb.st_size) {
+        Resp record = {};
+        size_t used = 0;
+        int rc = analysisResp(mapData + pos, (size_t)sb.st_size - pos, &record, &used);
+        if (rc == 0) {
+          rc = applyAofRecord(&record);
+          freeResp(&record, 0);
+        }
+        if (rc != 0 || used == 0) {
+          LOG_ERROR("AOF replay failed: file=%s offset=%zu", _config.kvdb, pos);
+          munmap(mapData, sb.st_size);
+          close(fd);
+          return -1;
+        }
+        pos += used;
         loadSize++;
       }
     }

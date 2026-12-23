@@ -2,16 +2,12 @@
 #include "../include/RBMap.h"
 #include "../common/kvlog.h"
 // #include "defer.h"
+#include <limits.h>
 #include <strings.h>
 
 RBMap g_fdMsgCacheMap;
 
 EventInputCB g_cb = NULL;
-
-typedef struct {
-  size_t size;
-  CharP *args;
-} RespArg;
 
 // 半包缓存按容量翻倍，只在扩容时搬迁历史数据，避免大请求每次收包都全量复制。
 static int appendCacheMessage(MapNode *node, const CharP *msg) {
@@ -49,122 +45,72 @@ static int appendCacheMessage(MapNode *node, const CharP *msg) {
   return 0;
 }
 
+// 只借用字符串字节；长度和指针按实际 RESP 类型读取。
+static CharP commandArgument(const Resp *arg) {
+  if (arg->type == eBulkString)
+    return (CharP){.buffer = arg->data.binStrData.data, .length = arg->data.binStrData.dataLen};
+  return (CharP){.buffer = arg->data.strData.data, .length = arg->data.strData.dataLen};
+}
+
 int respToCMD(Resp *resp, ProtocolCMD *cmd) {
   if (resp == NULL || cmd == NULL || resp->type != eArr)
     return -1;
 
-  RespArg arg = {};
-  arg.size = resp->data.arrData.count;
-  arg.args = (CharP *)kvs_malloc(sizeof(CharP) * arg.size);
-
-  for (size_t i = 0; i < arg.size; i++) {
-    Resp *tempObj = resp->data.arrData.contents + i;
-    CharP *tempArg = arg.args + i;
-
-    if (tempObj->type == eBulkString) {
-      tempArg->buffer = tempObj->data.binStrData.data;
-      tempArg->length = tempObj->data.binStrData.dataLen;
-    } else if (tempObj->type == eString) {
-      tempArg->buffer = tempObj->data.strData.data;
-      tempArg->length = tempObj->data.strData.dataLen;
-    } else {
-      kvs_free(arg.args);
-      arg.args = NULL;
+  size_t count = resp->data.arrData.count;
+  const Resp *args = resp->data.arrData.contents;
+  if (!count || !args)
+    return eFormatError;
+  for (size_t i = 0; i < count; ++i) {
+    if (args[i].type != eBulkString && args[i].type != eString)
       return eFormatError;
-    }
   }
 
-  // 解析命令：在命令表 cmdStr 中按命令名查找对应类型（忽略大小写）
-  CharP *cmdType = arg.args;
+  CharP verb = commandArgument(&args[0]);
   cmd->type = eNone;
-  for (size_t i = 0; i < sizeof(CmdStrList) / sizeof(CmdStrList[0]); i++) {
+  for (size_t i = 0; i < sizeof(CmdStrList) / sizeof(CmdStrList[0]); ++i) {
     const char *name = CmdStrList[i]._commandStr;
-    if (strncasecmp(cmdType->buffer, name, strlen(name)) == 0) {
+    size_t len = strlen(name);
+    if (verb.buffer && verb.length >= len && strncasecmp(verb.buffer, name, len) == 0) {
       cmd->type = CmdStrList[i]._type;
       break;
     }
   }
 
+  size_t expected;
   switch (cmd->type) {
   case eCmdSet:
-    if (arg.size != 3) {
-      kvs_free(arg.args);
-      arg.args = NULL;
-      return eFormatError;
-    }
-    cmd->key = (arg.args + 1)->buffer;
-    cmd->keyLen = (arg.args + 1)->length;
-    cmd->value = (arg.args + 2)->buffer;
-    cmd->valueLen = (arg.args + 2)->length;
+  case eCmdPSync:
+  case eCmdReplicaOf:
+    expected = 3;
     break;
   case eCmdGet:
   case eCmdDel:
   case eCmdExist:
-    if (arg.size != 2) {
-      kvs_free(arg.args);
-      arg.args = NULL;
-      return eFormatError;
-    }
-    cmd->key = (arg.args + 1)->buffer;
-    cmd->keyLen = (arg.args + 1)->length;
+  case eCmdSyncHandshake:
+  case eCmdSyncReplyHandshake:
+  case eCmdSyncStream:
+    expected = 2;
     break;
-  case eCmdPSync:
-  case eCmdReplicaOf: {
-    if (arg.size != 3) {
-      kvs_free(arg.args);
-      arg.args = NULL;
-      return eFormatError;
-    }
-
-    // key 主机IP 主机端口
-    cmd->key = (arg.args + 1)->buffer;
-    cmd->keyLen = (arg.args + 1)->length;
-    cmd->value = (arg.args + 2)->buffer;
-    cmd->valueLen = (arg.args + 2)->length;
-
-  } break;
-  case eCmdSyncHandshake:{
-    if (arg.size != 2) {
-      kvs_free(arg.args);
-      arg.args = NULL;
-      return eFormatError;
-    }
-    // 工作端口
-    cmd->key = (arg.args + 1)->buffer;
-    cmd->keyLen = (arg.args + 1)->length;
-  }break;
-  case eCmdSyncReplyHandshake: {
-    if (arg.size != 2) {
-      kvs_free(arg.args);
-      arg.args = NULL;
-      return eFormatError;
-    }
-    // 分配个从机的Key
-    cmd->key = (arg.args + 1)->buffer;
-    cmd->keyLen = (arg.args + 1)->length;
-  } break;
-  case eCmdSyncStream: {
-    if (arg.size != 2) {
-      kvs_free(arg.args);
-      arg.args = NULL;
-      return eFormatError;
-    }
-    // 从机 Handle
-    cmd->key = (arg.args + 1)->buffer;
-    cmd->keyLen = (arg.args + 1)->length;
-  } break;
-  case eNone: {
-    // 未匹配到任何命令
-    kvs_free(arg.args);
-    arg.args = NULL;
+  case eNone:
     return -2;
-  }
   default:
-    // 无额外参数的命令
-    break;
+    return 0;
   }
-  kvs_free(arg.args);
-  arg.args = NULL;
+  if (count != expected)
+    return eFormatError;
+
+  CharP key = commandArgument(&args[1]);
+  if (key.length > INT_MAX)
+    return eFormatError;
+  cmd->key = key.buffer;
+  cmd->keyLen = (int)key.length;
+  if (count == 3) {
+    CharP value = commandArgument(&args[2]);
+    if (value.length > INT_MAX)
+      return eFormatError;
+    cmd->value = value.buffer;
+    cmd->valueLen = (int)value.length;
+  }
   return 0;
 }
 

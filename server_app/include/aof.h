@@ -42,5 +42,5 @@ int creatAOFTool(AOFTool* aofTool, char* fileName, size_t queueSize);
 // 排空队列并同步文件；任一日志写入或 fsync 失败时返回 -1。
 int destroyAOFTool(AOFTool* aofTool);
 
-// 成功后由 AOF 线程接管 log->buffer；失败时仍由调用方释放。
+// log->buffer 由 kvs_malloc 分配。成功后由 AOF 线程接管，失败时仍由调用方释放。
 int appendLog(AOFTool* aofTool, AOFLog* log);

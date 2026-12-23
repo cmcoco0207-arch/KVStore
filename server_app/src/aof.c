@@ -173,7 +173,7 @@ static void *doRun(void *arg)
 
 		int result = writeBatch(aofTool, logs, count);
 		for (size_t i = 0; i < count; i++)
-			free(logs[i].buffer);
+			kvs_free(logs[i].buffer);
 		if (result != 0)
 		{
 			LOG_ERROR("AOF write failed: %s", strerror(-result));
@@ -182,7 +182,7 @@ static void *doRun(void *arg)
 			aofTool->flag = 2;
 			AOFLog log = {};
 			while (queueDequeue(&aofTool->aofQueue, &log) == 0)
-				free(log.buffer);
+				kvs_free(log.buffer);
 			pthread_cond_broadcast(&aofTool->cond);
 			pthread_mutex_unlock(&aofTool->mutex);
 			break;
