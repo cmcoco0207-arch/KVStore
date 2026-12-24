@@ -114,6 +114,36 @@ int respToCMD(Resp *resp, ProtocolCMD *cmd) {
   return 0;
 }
 
+static int appendReply(CharP *batch, size_t *capacity, CharP *reply) {
+  if (reply->length > (size_t)INT_MAX - batch->length)
+    return eOprError;
+
+  if (batch->buffer == NULL) {
+    // 第一条回复直接作为整批的缓冲区。
+    *batch = *reply;
+    *capacity = batch->length;
+    *reply = (CharP){0};
+    return eNoError;
+  }
+
+  size_t required = batch->length + reply->length;
+  if (required > *capacity) {
+    size_t newCapacity = *capacity > INT_MAX / 2 ? INT_MAX : *capacity * 2;
+    if (newCapacity < required)
+      newCapacity = required;
+    char *buffer = kvs_malloc(newCapacity);
+    if (buffer == NULL)
+      return eOprError;
+    memcpy(buffer, batch->buffer, batch->length);
+    kvs_free(batch->buffer);
+    batch->buffer = buffer;
+    *capacity = newCapacity;
+  }
+  memcpy(batch->buffer + batch->length, reply->buffer, reply->length);
+  batch->length = required;
+  return eNoError;
+}
+
 int msgInputCB(int key, CharP *msg, char **response, int *replyLen) {
   *response = NULL;
   *replyLen = 0;
@@ -137,6 +167,7 @@ int msgInputCB(int key, CharP *msg, char **response, int *replyLen) {
 
   size_t used = 0;
   CharP replyMsg = {};
+  size_t replyCapacity = 0;
   while (1) {
     Resp resp = {};
     size_t offset = used;
@@ -169,10 +200,15 @@ int msgInputCB(int key, CharP *msg, char **response, int *replyLen) {
 
     CharP pChar = {};
     res = serializeResp(&replyResp, &pChar.buffer, &pChar.length);
-    assert(res == eNoError);
-    appendChar(&replyMsg, &pChar);
-    destroyChar(&pChar);
     freeResp(&replyResp, 1);
+    if (res == eNoError)
+      res = appendReply(&replyMsg, &replyCapacity, &pChar);
+    destroyChar(&pChar);
+    if (res != eNoError) {
+      LOG_ERROR("pipeline reply failed fd=%d input_offset=%zu", key, offset);
+      destroyChar(&replyMsg);
+      return eOprError;
+    }
   }
 
   // 已消费的数据原地移除，保留容量供同一连接后续请求复用。
@@ -185,7 +221,7 @@ int msgInputCB(int key, CharP *msg, char **response, int *replyLen) {
   }
 
   *response = replyMsg.buffer;
-  *replyLen = replyMsg.length;
+  *replyLen = (int)replyMsg.length;
   return eNoError;
 }
 

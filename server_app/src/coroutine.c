@@ -1,4 +1,6 @@
 #include <nty_coroutine.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 
 #include "coroutine.h"
@@ -137,6 +139,13 @@ static void acceptCB(void *arg) {
     if (fd < 0) {
       if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
         LOG_ERROR("NtyCo accept fd=%d failed: %s", task->fd, strerror(errno));
+      continue;
+    }
+    int noDelay = 1;
+    if (!isUnixListener &&
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay)) != 0) {
+      LOG_ERROR("TCP_NODELAY fd=%d failed: %s", fd, strerror(errno));
+      nty_close(fd);
       continue;
     }
     // nty_accept 设置了非阻塞模式，另外保留 exec 时关闭的行为。

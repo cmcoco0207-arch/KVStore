@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -43,7 +44,9 @@ int kvs_request(struct conn *c) {
   char *response = NULL;
   int responseLen = 0;
   int res = kvs_handler(c->fd, &msg, &response, &responseLen);
-  if (res != eNoError || responseLen == 0) {
+  if (res != eNoError)
+    return res;
+  if (responseLen == 0) {
     return -1;
   }
 
@@ -133,6 +136,14 @@ int accept_cb(int fd) {
     return -1;
   }
 
+  int noDelay = 1;
+  if (fd != _config.udsServerFd &&
+      setsockopt(clientfd, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay)) != 0) {
+    LOG_ERROR("TCP_NODELAY fd=%d failed: %s", clientfd, strerror(errno));
+    close(clientfd);
+    return -1;
+  }
+
   int flags = fcntl(clientfd, F_GETFL, 0);
   fcntl(clientfd, F_SETFL, flags | O_NONBLOCK);
 
@@ -197,6 +208,8 @@ int recv_cb(int fd) {
   int res = kvs_request(&conn_list[fd]);
   if (res == eNoError)
     set_event(fd, EPOLLOUT, 0);
+  else if (res == eOprError)
+    closeConnection(fd);
   return count;
 }
 
