@@ -17,3 +17,6 @@
 #define EXIT_FINAL_ACK      14
 #define EXIT_MEMORY         15
 #define EXIT_RDMA_CLEANUP   16
+#define EXIT_SNAPSHOT_LIMIT 17 // 快照超过单次 WRITE 或 MR 的长度上限
+#define EXIT_SNAPSHOT_MR    18 // 注册快照 MR 或查询设备能力失败
+#define EXIT_SNAPSHOT_WRITE 19 // 投递或完成整文件 WRITE 失败

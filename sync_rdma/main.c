@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <endian.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,59 +13,86 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define CHUNK_SIZE (1024u * 1024u)
+#define CONTROL_BYTES 4096u
 #define WAIT_MS 30000
 #define ACCEPT_MS 180000
 
-#define NEXT 'N' //对端可继续发送
+#define SIZE_REQUEST 'S'
+#define READY 'R'
+#define FIN 'F'
 #define DONE 'D' //传输结束
+
+// READY 公告数据区；控制区始终单独投递 RECV。线上字段使用网络字节序。
+typedef struct ReadyMessage {
+  uint64_t address;
+  uint64_t length;
+  uint32_t rkey;
+  uint32_t type;
+} ReadyMessage;
+_Static_assert(sizeof(ReadyMessage) == 24, "Invalid READY message layout");
+
+static int snapshotWaitMs(uint64_t size) {
+  // 注册、整文件 WRITE 和文件提交都可能超过控制消息的基础超时。
+  uint64_t mib = size / (1024 * 1024);
+  return mib > (INT_MAX - WAIT_MS) / 1000 ? INT_MAX : WAIT_MS + (int)mib * 1000;
+}
 
 static int sendToken(RDMAConnManger *ctx, char token) {
   return sendRDMAData(ctx, &token, 1) == 1 ? EXIT_OK : EXIT_SEND;
 }
 
-static int expectToken(RDMAConnManger *ctx, char token) {
+static int receiveControl(RDMAConnManger *ctx, void *message, size_t length, int timeoutMs) {
   char *data = NULL;
-  size_t n = recvRDMAData(ctx, &data, WAIT_MS);
+  size_t n = recvRDMAData(ctx, &data, timeoutMs);
   int rc = EXIT_OK;
   if (n == (size_t)-1)
     rc = EXIT_RECEIVE;
-  else if (n != 1 || data[0] != token)
+  else if (n != length)
     rc = EXIT_PROTOCOL;
+  else
+    memcpy(message, data, length);
   free(data);
   return rc;
 }
 
+static int expectToken(RDMAConnManger *ctx, char token, int timeoutMs) {
+  char received;
+  int rc = receiveControl(ctx, &received, sizeof(received), timeoutMs);
+  if (rc)
+    return rc;
+  return received == token ? EXIT_OK : EXIT_PROTOCOL;
+}
+
 static int sendFile(RDMAConnManger *ctx, FILE *file, uint64_t size) {
-  int rc = expectToken(ctx, NEXT);
+  int rc = expectToken(ctx, SIZE_REQUEST, WAIT_MS);
   if (rc)
     return rc;
   uint64_t header = htobe64(size);
   if (sendRDMAData(ctx, (const char *)&header, sizeof(header)) != sizeof(header))
     return EXIT_SEND;
 
-  char *chunk = size ? malloc(ctx->bufferCapacity) : NULL;
-  if (size && !chunk)
-    return EXIT_MEMORY;
-  while (size) {
-    rc = expectToken(ctx, NEXT);
+  int timeoutMs = snapshotWaitMs(size);
+  if (size) {
+    rc = prepareSnapshotRegion(ctx, fileno(file), size, NULL);
     if (rc)
-      break;
-    size_t n = size < ctx->bufferCapacity ? (size_t)size : ctx->bufferCapacity;
-    if (fread(chunk, 1, n, file) != n) {
-      rc = EXIT_SOURCE_READ;
-      break;
-    }
-    if (sendRDMAData(ctx, chunk, n) != n) {
-      rc = EXIT_SEND;
-      break;
-    }
-    size -= n;
+      return rc;
   }
-  free(chunk);
-  if (!rc && expectToken(ctx, DONE))
-    rc = EXIT_FINAL_ACK;
-  return rc;
+  ReadyMessage ready;
+  rc = receiveControl(ctx, &ready, sizeof(ready), timeoutMs);
+  if (rc)
+    return rc;
+  SnapshotRegion target = {.address = be64toh(ready.address), .length = be64toh(ready.length),
+                           .rkey = ntohl(ready.rkey)};
+  if (ntohl(ready.type) != READY || target.length != size)
+    return EXIT_PROTOCOL;
+  if (size) {
+    rc = writeSnapshotOnce(ctx, &target, timeoutMs);
+    if (rc)
+      return rc;
+  }
+  if (sendToken(ctx, FIN))
+    return EXIT_SEND;
+  return expectToken(ctx, DONE, timeoutMs) ? EXIT_FINAL_ACK : EXIT_OK;
 }
 
 static int client(RDMAConnManger *ctx, struct sockaddr_in addr, const char *path) {
@@ -84,34 +112,28 @@ static int client(RDMAConnManger *ctx, struct sockaddr_in addr, const char *path
 }
 
 static int receiveFile(RDMAConnManger *ctx, FILE *file) {
-  if (sendToken(ctx, NEXT))
+  if (sendToken(ctx, SIZE_REQUEST))
     return EXIT_SEND;
-  char *data = NULL;
-  size_t n = recvRDMAData(ctx, &data, WAIT_MS);
   uint64_t header;
-  if (n != sizeof(header)) {
-    free(data);
-    return n == (size_t)-1 ? EXIT_RECEIVE : EXIT_PROTOCOL;
+  int rc = receiveControl(ctx, &header, sizeof(header), WAIT_MS);
+  if (rc)
+    return rc;
+  uint64_t size = be64toh(header);
+  SnapshotRegion target = {0};
+  if (size) {
+    rc = prepareSnapshotRegion(ctx, -1, size, &target);
+    if (rc)
+      return rc;
   }
-  memcpy(&header, data, sizeof(header));
-  free(data);
-  uint64_t remaining = be64toh(header);
-  while (remaining) {
-    if (sendToken(ctx, NEXT))
-      return EXIT_SEND;
-    n = recvRDMAData(ctx, &data, WAIT_MS);
-    if (n == (size_t)-1)
-      return EXIT_RECEIVE;
-    if (!n || n > remaining) {
-      free(data);
-      return EXIT_PROTOCOL;
-    }
-    size_t written = fwrite(data, 1, n, file);
-    free(data);
-    if (written != n)
-      return EXIT_TARGET_WRITE;
-    remaining -= n;
-  }
+  ReadyMessage ready = {.address = htobe64(target.address), .length = htobe64(target.length),
+                        .rkey = htonl(target.rkey), .type = htonl(READY)};
+  if (sendRDMAData(ctx, (const char *)&ready, sizeof(ready)) != sizeof(ready))
+    return EXIT_SEND;
+  rc = expectToken(ctx, FIN, snapshotWaitMs(size));
+  if (rc)
+    return rc;
+  if (size && fwrite((const void *)(uintptr_t)target.address, 1, (size_t)size, file) != size)
+    return EXIT_TARGET_WRITE;
   return EXIT_OK;
 }
 
@@ -165,7 +187,7 @@ int main(int argc, char **argv) {
       errno || *end || port < 1 || port > UINT16_MAX || inet_pton(AF_INET, argv[3], &addr.sin_addr) != 1)
     return EXIT_ARGUMENT;
   addr.sin_port = htons((uint16_t)port);
-  RDMAConnManger ctx = {.bufferCapacity = CHUNK_SIZE};
+  RDMAConnManger ctx = {.bufferCapacity = CONTROL_BYTES};
   int rc = EXIT_RDMA_INIT;
   if (!initRDMAContext(&ctx)) {
     if (strcmp(argv[1], "server") == 0)

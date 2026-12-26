@@ -7,6 +7,7 @@
  */
 #pragma once
 #include <netinet/in.h>
+#include <stdint.h>
 
 struct RDMAImp;
 
@@ -68,3 +69,14 @@ size_t recvRDMAData(RDMAConnManger *manger, char **buffer, int timeoutMs);
 size_t doRDMAWrite(RDMAConnManger *manger, const char *data, size_t length);
 // timeoutMs 含义及超时后的清理要求同 recvRDMAData。
 size_t doRDMARead(RDMAConnManger *manger, char **buffer, int timeoutMs);
+
+typedef struct SnapshotRegion {
+  uint64_t address;
+  uint64_t length;
+  uint32_t rkey;
+} SnapshotRegion;
+
+// fd >= 0：映射只读快照源，region 可为空；fd == -1：申请并返回远端可写的接收区。
+// 非空区域由 context 持有，两个快照接口返回 exitCode.h 中的退出码。
+int prepareSnapshotRegion(RDMAConnManger *ctx, int fd, uint64_t length, SnapshotRegion *region);
+int writeSnapshotOnce(RDMAConnManger *ctx, const SnapshotRegion *target, int timeoutMs);

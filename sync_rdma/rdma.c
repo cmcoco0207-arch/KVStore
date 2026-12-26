@@ -1,4 +1,5 @@
 #include "rdma.h"
+#include "exitCode.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <infiniband/verbs.h>
@@ -9,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 
 typedef struct RemoteInfo {
@@ -51,6 +53,7 @@ typedef struct RDMAImp {
   struct ibv_cq *cq;
   struct ibv_mr *recvMR;
   struct ibv_mr *sendMR;
+  struct ibv_mr *snapshotMR;
   struct rdma_cm_event *event;
   RemoteInfo remoteInfo;
   uint64_t nextTaskId;
@@ -174,7 +177,7 @@ static int waitRDMACompletion(RDMAConnManger *manger, uint64_t id,
 
     if (wc.status == IBV_WC_SUCCESS && !matchesRDMAOpcode(completed->type, wc.opcode)) {
       fprintf(stderr, "RDMA completion opcode mismatch id=%lu type=%d opcode=%d",
-               wc.wr_id, completed->type, wc.opcode);
+              wc.wr_id, completed->type, wc.opcode);
       manger->status = eRDMAError;
       return -1;
     }
@@ -430,6 +433,16 @@ int destroyRDMAContext(RDMAConnManger *manger) {
     rdma_destroy_qp(imp->cmID);
   }
 
+  if (imp->snapshotMR != NULL) {
+    void *address = imp->snapshotMR->addr;
+    size_t length = imp->snapshotMR->length;
+    if (ibv_dereg_mr(imp->snapshotMR) != 0) {
+      fprintf(stderr, "ibv_dereg_mr snapshotMR failed\n");
+      return -1;
+    }
+    imp->snapshotMR = NULL;
+    munmap(address, length);
+  }
   if (manger->imp->recvMR != NULL) {
     if (ibv_dereg_mr(imp->recvMR) != 0) {
       fprintf(stderr, "ibv_dereg_mr recvMR failed");
@@ -1033,4 +1046,70 @@ size_t doRDMARead(RDMAConnManger *manger, char **buffer, int timeoutMs) {
     return -1;
   }
   return copyRDMAResult(manger, buffer, result.byte_len);
+}
+
+int prepareSnapshotRegion(RDMAConnManger *ctx, int fd, uint64_t length, SnapshotRegion *region) {
+  if (!ctx || ctx->status != eRDMAConnected || !ctx->imp || ctx->imp->snapshotMR || !length || fd < -1 || (fd == -1 && !region))
+    return EXIT_ARGUMENT;
+  RDMAImp *imp = ctx->imp;
+  struct rdma_cm_id *id = imp->connectdCMID;
+  struct ibv_device_attr device;
+  struct ibv_port_attr port;
+  int rc = ibv_query_device(id->verbs, &device);
+  if (!rc)
+    rc = ibv_query_port(id->verbs, id->port_num, &port);
+  if (rc) {
+    fprintf(stderr, "Cannot query snapshot MR limits: %s\n", strerror(rc));
+    return EXIT_SNAPSHOT_MR;
+  }
+  if (length > SIZE_MAX || length > UINT32_MAX || length > device.max_mr_size || length > port.max_msg_sz) {
+    fprintf(stderr, "Snapshot too large for one WRITE: bytes=%" PRIu64 " max_mr=%" PRIu64 " max_msg=%" PRIu32 "\n",
+            length, device.max_mr_size, port.max_msg_sz);
+    return EXIT_SNAPSHOT_LIMIT;
+  }
+
+  int target = fd == -1;
+  void *address = mmap(NULL, (size_t)length, target ? PROT_READ | PROT_WRITE : PROT_READ,
+                       target ? MAP_PRIVATE | MAP_ANONYMOUS : MAP_PRIVATE, fd, 0);
+  if (address == MAP_FAILED) {
+    fprintf(stderr, "Map snapshot bytes=%" PRIu64 ": %s\n", length, strerror(errno));
+    return EXIT_MEMORY;
+  }
+  struct ibv_mr *mr = ibv_reg_mr(imp->pd, address, (size_t)length,
+                                 target ? IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE : 0);
+  if (!mr) {
+    fprintf(stderr, "Register snapshot MR bytes=%" PRIu64 ": %s\n", length, strerror(errno));
+    munmap(address, (size_t)length);
+    return EXIT_SNAPSHOT_MR;
+  }
+  imp->snapshotMR = mr;
+  if (region)
+    *region = (SnapshotRegion){.address = (uintptr_t)address, .length = length, .rkey = mr->rkey};
+  return EXIT_OK;
+}
+
+int writeSnapshotOnce(RDMAConnManger *ctx, const SnapshotRegion *target, int timeoutMs) {
+  if (!ctx || ctx->status != eRDMAConnected || !ctx->imp || !target || timeoutMs < -1)
+    return EXIT_ARGUMENT;
+  RDMAImp *imp = ctx->imp;
+  struct ibv_mr *source = imp->snapshotMR;
+  if (!source || !target->address || target->length != source->length || target->length - 1 > UINT64_MAX - target->address)
+    return EXIT_PROTOCOL;
+
+  RDMATask *task = registerRDMATask(imp, RDMA_TASK_WRITE);
+  if (!task)
+    return EXIT_SNAPSHOT_WRITE;
+  struct ibv_sge sge = {.addr = (uintptr_t)source->addr, .length = (uint32_t)source->length, .lkey = source->lkey};
+  struct ibv_send_wr wr = {.wr_id = task->id, .sg_list = &sge, .num_sge = 1, .opcode = IBV_WR_RDMA_WRITE, .send_flags = IBV_SEND_SIGNALED};
+  wr.wr.rdma.remote_addr = target->address;
+  wr.wr.rdma.rkey = target->rkey;
+  struct ibv_send_wr *bad;
+  int rc = ibv_post_send(imp->connectdCMID->qp, &wr, &bad);
+  if (rc) {
+    fprintf(stderr, "Post snapshot WRITE bytes=%zu: %s\n", source->length, strerror(rc));
+    releaseRDMATask(imp, task);
+    return EXIT_SNAPSHOT_WRITE;
+  }
+  struct ibv_wc result = {};
+  return waitRDMACompletion(ctx, task->id, &result, timeoutMs) ? EXIT_SNAPSHOT_WRITE : EXIT_OK;
 }
